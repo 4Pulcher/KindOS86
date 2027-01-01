@@ -1,0 +1,558 @@
+/* KOS filesystem: bitmap allocator, chained directory listings, extent
+ * files with link counts, trash/archive policy, defrag, debug/check/fix.
+ * Shell command dispatch lives here too.
+ */
+#import <objc.h>
+#import <types.h>
+#import <string.h>
+#import <io.h>
+#import <fb.h>
+#import <vm.h>
+#import <ata.h>
+#import <fs.h>
+
+/* ================= disk block cache ================= */
+
+static superblock_t sb;
+static uint8_t      bitmap[8192];       /* 1 bit per block, max 65536 blocks */
+static uint32_t     cwd_lba;            /* current directory first block */
+static char         cwd_name[64] = "/";
+static BOOL         fs_ok = false;
+
+static dir_block_t  dbuf;                /* scratch dir block */
+static uint8_t      blkbuf[FS_BLOCK_SIZE];  /* scratch block */
+static uint8_t      filebuf[FS_BLOCK_SIZE]; /* second scratch block */
+
+#define MAX_DISK_BLOCKS (sizeof(bitmap) * 8)
+
+static BOOL read_block(uint32_t lba, void *buf) {
+    return ata_read(lba, FS_BLOCK_SECT, buf);
+}
+static BOOL write_block(uint32_t lba, const void *buf) {
+    return ata_write(lba, FS_BLOCK_SECT, buf);
+}
+
+/* ================= bitmap ================= */
+
+static void bitmap_set(uint32_t block, int used) {
+    uint32_t byte = block / 8, bit = block % 8;
+    if (used) bitmap[byte] |= (1 << bit); else bitmap[byte] &= (uint8_t)~(1 << bit);
+}
+static int bitmap_get(uint32_t block) { return (bitmap[block / 8] >> (block % 8)) & 1; }
+
+static uint32_t bitmap_sectors(void) { return sb.block_count / 8 / 512 + 1; }
+
+static void bitmap_load(void) {
+    memset(bitmap, 0, sizeof(bitmap));
+    ata_read(sb.bitmap_lba, bitmap_sectors(), bitmap);
+}
+static void bitmap_save(void) {
+    ata_write(sb.bitmap_lba, bitmap_sectors(), bitmap);
+}
+
+/* first-fit run of n free blocks; returns block index or -1 */
+static int bitmap_alloc_run(uint32_t n, uint32_t *run_len) {
+    uint32_t run = 0;
+    for (uint32_t b = 2; b < sb.block_count && b < MAX_DISK_BLOCKS; b++) {
+        if (!bitmap_get(b)) {
+            if (run == 0) *run_len = 0;
+            run++;
+            if (run >= n) { *run_len = n; return (int)(b - n + 1); }
+        } else run = 0;
+    }
+    if (run > 0) { *run_len = run; return -1; }  /* only a shorter hole left */
+    *run_len = 0;
+    return -1;
+}
+
+static int block_alloc(uint32_t *out_lba) {
+    uint32_t len;
+    int blk = bitmap_alloc_run(1, &len);
+    if (blk < 0) return -1;
+    bitmap_set(blk, 1);
+    sb.free_blocks--;
+    *out_lba = (uint32_t)blk * FS_BLOCK_SECT;
+    return 0;
+}
+
+static void block_free(uint32_t lba) {
+    uint32_t blk = lba / FS_BLOCK_SECT;
+    if (blk < sb.block_count && bitmap_get(blk)) {
+        bitmap_set(blk, 0);
+        sb.free_blocks++;
+    }
+}
+
+/* ================= directory listings ================= */
+
+static void dir_read(uint32_t lba, dir_block_t *d) { read_block(lba, d); }
+static void dir_write(uint32_t lba, dir_block_t *d) { write_block(lba, d); }
+
+static void dir_init_block(dir_block_t *d, uint32_t next) {
+    memset(d, 0, sizeof(*d));
+    d->chain_next_lba = next;
+}
+
+int strncmp2(const char *a, const char *b, int n);
+
+/* find entry by name; *out_lba = block containing it, *out_idx = slot */
+static BOOL dir_find(uint32_t dir_lba, const char *name,
+                     uint32_t *out_lba, int *out_idx, dir_entry_t *out_ent) {
+    uint32_t lba = dir_lba;
+    while (lba) {
+        dir_read(lba, &dbuf);
+        for (int i = 0; i < dbuf.count; i++)
+            if (strncmp2(dbuf.entries[i].name, name, 8) == 0) {
+                if (out_lba) *out_lba = lba;
+                if (out_idx) *out_idx = i;
+                if (out_ent) *out_ent = dbuf.entries[i];
+                return true;
+            }
+        lba = dbuf.chain_next_lba;
+    }
+    return false;
+}
+
+int strncmp2(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (uint8_t)a[i] - (uint8_t)b[i];
+        if (!a[i]) return 0;
+    }
+    return 0;
+}
+
+/* insert entry (name truncated to 8); keeps entries sorted within a block */
+static BOOL dir_insert(uint32_t dir_lba, const char *name, uint8_t type, uint32_t lba) {
+    uint32_t cur = dir_lba;
+    while (1) {
+        dir_read(cur, &dbuf);
+        if (dbuf.count < 254) {
+            int pos = dbuf.count;
+            for (int i = 0; i < dbuf.count; i++)
+                if (strncmp2(dbuf.entries[i].name, name, 8) > 0) { pos = i; break; }
+            for (int i = dbuf.count; i > pos; i--) dbuf.entries[i] = dbuf.entries[i - 1];
+            memset(&dbuf.entries[pos], 0, sizeof(dir_entry_t));
+            for (int i = 0; i < 8 && name[i]; i++) dbuf.entries[pos].name[i] = name[i];
+            dbuf.entries[pos].type = type;
+            dbuf.entries[pos].lba = lba;
+            dbuf.count++;
+            dir_write(cur, &dbuf);
+            return true;
+        }
+        if (!dbuf.chain_next_lba) {
+            uint32_t nlba;
+            if (block_alloc(&nlba) < 0) return false;
+            dbuf.chain_next_lba = nlba;
+            dir_write(cur, &dbuf);
+            dir_init_block(&dbuf, 0);
+            dir_write(nlba, &dbuf);
+            cur = nlba;
+            continue;
+        }
+        cur = dbuf.chain_next_lba;
+    }
+}
+
+/* remove one entry by name; returns its lba (or 0 if not found) */
+static uint32_t dir_remove(uint32_t dir_lba, const char *name) {
+    uint32_t lba = dir_lba;
+    while (lba) {
+        dir_read(lba, &dbuf);
+        for (int i = 0; i < dbuf.count; i++)
+            if (strncmp2(dbuf.entries[i].name, name, 8) == 0) {
+                uint32_t file_lba = dbuf.entries[i].lba;
+                for (int j = i; j < dbuf.count - 1; j++) dbuf.entries[j] = dbuf.entries[j + 1];
+                dbuf.count--;
+                dir_write(lba, &dbuf);
+                return file_lba;
+            }
+        lba = dbuf.chain_next_lba;
+    }
+    return 0;
+}
+
+/* ================= file headers ================= */
+
+static BOOL header_read(uint32_t lba, file_header_t *h) {
+    if (!read_block(lba, blkbuf)) return false;
+    memcpy(h, blkbuf, sizeof(*h));
+    return h->magic == FS_MAGIC_FILE;
+}
+
+static void header_write(uint32_t lba, file_header_t *h, const uint8_t *inline_data) {
+    memcpy(blkbuf, h, sizeof(*h));
+    if (inline_data) memcpy(blkbuf + 1024, inline_data, FS_INLINE_DATA);
+    write_block(lba, blkbuf);
+}
+
+/* allocate blocks for size bytes of data (after the header block) */
+static BOOL extents_alloc(file_header_t *h, uint32_t size) {
+    h->extent_count = 0;
+    if (size <= FS_INLINE_DATA) return true;   /* fits in header block */
+    uint32_t need = (size - FS_INLINE_DATA + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
+    while (need > 0 && h->extent_count < FS_MAX_EXTENTS) {
+        uint32_t want = need > 64 ? 64 : need;
+        uint32_t got;
+        int blk = bitmap_alloc_run(want, &got);
+        if (blk < 0) {
+            if (got == 0) return false;
+            want = got;
+            blk = bitmap_alloc_run(got, &got);
+            if (blk < 0) return false;
+        }
+        for (uint32_t i = 0; i < want; i++) bitmap_set(blk + i, 1);
+        sb.free_blocks -= want;
+        h->extents[h->extent_count].lba = (uint32_t)blk * FS_BLOCK_SECT;
+        h->extents[h->extent_count].blocks = want;
+        h->extent_count++;
+        need -= want;
+    }
+    return need == 0;
+}
+
+static void extents_free(file_header_t *h) {
+    for (uint32_t i = 0; i < h->extent_count; i++)
+        for (uint32_t b = 0; b < h->extents[i].blocks; b++)
+            block_free(h->extents[i].lba + b * FS_BLOCK_SECT);
+    h->extent_count = 0;
+}
+
+/* read whole file data (after header) into buf; returns bytes or -1 */
+static int file_read_data(uint32_t lba, file_header_t *h, uint8_t *buf, uint32_t bufsz) {
+    uint32_t len = h->length < bufsz ? h->length : bufsz;
+    uint32_t inline_len = len < FS_INLINE_DATA ? len : FS_INLINE_DATA;
+    read_block(lba, blkbuf);
+    memcpy(buf, blkbuf + 1024, inline_len);
+    uint32_t done = inline_len;
+    for (uint32_t e = 0; e < h->extent_count && done < len; e++) {
+        for (uint32_t b = 0; b < h->extents[e].blocks && done < len; b++) {
+            read_block(h->extents[e].lba + b * FS_BLOCK_SECT, blkbuf);
+            uint32_t chunk = len - done;
+            if (chunk > FS_BLOCK_SIZE) chunk = FS_BLOCK_SIZE;
+            memcpy(buf + done, blkbuf, chunk);
+            done += chunk;
+        }
+    }
+    return (int)done;
+}
+
+/* ================= format / mount ================= */
+
+void fs_mount(void) {
+    if (!ata_present()) { fs_ok = false; return; }
+    ata_read(FS_SUPER_LBA, 1, &sb);
+    if (sb.magic != FS_MAGIC_SUPER) {
+        /* autoformat blank disk (skeleton convenience; real: format cmd) */
+        sb.magic = FS_MAGIC_SUPER; sb.version = FS_VERSION;
+        sb.block_count = 4096;                 /* 16 MB default image */
+        sb.bitmap_lba = 8;                     /* after kernel headroom */
+        sb.root_lba = 0;
+        memset(bitmap, 0, sizeof(bitmap));
+        bitmap_set(0, 1); bitmap_set(1, 1);
+        for (uint32_t s = 0; s < bitmap_sectors(); s++) bitmap_set((sb.bitmap_lba + s) / FS_BLOCK_SECT, 1);
+        sb.free_blocks = sb.block_count;
+        /* root + .trash + .archive */
+        uint32_t root_l, trash_l, arch_l;
+        block_alloc(&root_l); block_alloc(&trash_l); block_alloc(&arch_l);
+        dir_init_block(&dbuf, 0); dir_write(root_l, &dbuf);
+        dir_init_block(&dbuf, 0); dir_write(trash_l, &dbuf);
+        dir_init_block(&dbuf, 0); dir_write(arch_l, &dbuf);
+        dir_read(root_l, &dbuf);
+        dbuf.entries[0].type = DIRENT_DIR; dbuf.entries[0].lba = trash_l;
+        memcpy(dbuf.entries[0].name, ".trash", 7);
+        dbuf.entries[1].type = DIRENT_DIR; dbuf.entries[1].lba = arch_l;
+        memcpy(dbuf.entries[1].name, ".archive", 8);
+        dbuf.count = 2;
+        dir_write(root_l, &dbuf);
+        sb.root_lba = root_l;
+        ata_write(FS_SUPER_LBA, 1, &sb);
+        bitmap_save();
+    } else {
+        bitmap_load();
+    }
+    cwd_lba = sb.root_lba;
+    strcpy(cwd_name, "/");
+    fs_ok = true;
+}
+
+/* ================= commands (policy layer) ================= */
+
+typedef struct { const char *name; uint32_t lba; uint8_t type; } fs_ref_t;
+
+/* resolve a path (single-component steps, '/'-separated) to a dir or entry.
+ * returns: 0 = not found, 1 = found entry, 2 = found dir */
+static int path_resolve(const char *path, fs_ref_t *out) {
+    uint32_t dir = (path[0] == '/') ? sb.root_lba : cwd_lba;
+    char comp[16];
+    int ci = 0;
+    fs_ref_t cur = { "", dir, DIRENT_DIR };
+    if (path[0] == 0) { *out = cur; return 2; }
+    for (const char *p = path; ; p++) {
+        if (*p == '/' || *p == 0) {
+            comp[ci] = 0;
+            if (ci > 0) {
+                if (strncmp2(comp, ".", 8) == 0) { /* stay */ }
+                else if (strncmp2(comp, "..", 8) == 0) {
+                    /* TODO: parent tracking via '..' entries; stay for now */
+                } else {
+                    dir_entry_t e;
+                    if (!dir_find(dir, comp, 0, 0, &e)) return 0;
+                    cur.name = comp; cur.lba = e.lba; cur.type = e.type;
+                    if (e.type == DIRENT_DIR) dir = e.lba;
+                    else if (*p != 0) return 0;   /* file used as dir */
+                }
+                ci = 0;
+            }
+            if (*p == 0) break;
+        } else if (ci < 8) comp[ci++] = *p;
+    }
+    *out = cur;
+    return cur.type == DIRENT_DIR ? 2 : 1;
+}
+
+static void cmd_ls(Vm *vm, const char *path) {
+    fs_ref_t r;
+    int kind = path_resolve(path, &r);
+    uint32_t dir = (kind == 2) ? r.lba : cwd_lba;
+    uint32_t lba = dir;
+    while (lba) {
+        dir_read(lba, &dbuf);
+        for (int i = 0; i < dbuf.count; i++) {
+            dir_entry_t *e = &dbuf.entries[i];
+            file_header_t h;
+            char n[9];
+            for (int k = 0; k < 8; k++) n[k] = e->name[k];
+            n[8] = 0;
+            const char *kind2 = (e->type == DIRENT_DIR) ? "<DIR>" :
+                               (e->type == DIRENT_FILE) ? "FILE " : "?";
+            if (e->type == DIRENT_FILE && !header_read(e->lba, &h))
+                vm_printf(vm, "%s %s (dangling)\n", (uint32_t)kind2, (uint32_t)n, 0);
+            else
+                vm_printf(vm, "%s %s\n", (uint32_t)kind2, (uint32_t)n, 0);
+        }
+        lba = dbuf.chain_next_lba;
+    }
+}
+
+static void cmd_cd(Vm *vm, const char *path) {
+    fs_ref_t r;
+    if (path_resolve(path, &r) == 2) {
+        cwd_lba = r.lba;
+        strcpy(cwd_name, path);  /* simplified */
+    } else vm_printf(vm, "cd: no such directory\n", 0, 0, 0);
+}
+
+static void cmd_write(Vm *vm, const char *name, const char *text) {
+    file_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic = FS_MAGIC_FILE; h.version = FS_VERSION;
+    h.link_count = 1; h.length = strlen(text); h.created = h.modified = 0;
+    if (!extents_alloc(&h, h.length)) { vm_printf(vm, "write: disk full\n", 0, 0, 0); return; }
+    uint32_t lba;
+    if (block_alloc(&lba) < 0) { extents_free(&h); vm_printf(vm, "write: disk full\n", 0, 0, 0); return; }
+    memset(filebuf, 0, sizeof(filebuf));
+    uint32_t inline_len = h.length < FS_INLINE_DATA ? h.length : FS_INLINE_DATA;
+    memcpy(filebuf, text, inline_len);
+    memcpy(blkbuf, &h, sizeof(h));
+    memcpy(blkbuf + 1024, filebuf, FS_INLINE_DATA);
+    write_block(lba, blkbuf);
+    uint32_t done = inline_len;
+    for (uint32_t e = 0; e < h.extent_count; e++)
+        for (uint32_t b = 0; b < h.extents[e].blocks; b++) {
+            memset(filebuf, 0, sizeof(filebuf));
+            uint32_t chunk = h.length - done;
+            if (chunk > FS_BLOCK_SIZE) chunk = FS_BLOCK_SIZE;
+            memcpy(filebuf, text + done, chunk);
+            write_block(h.extents[e].lba + b * FS_BLOCK_SECT, filebuf);
+            done += chunk;
+        }
+    dir_insert(cwd_lba, name, DIRENT_FILE, lba);
+    bitmap_save();
+    vm_printf(vm, "wrote %d bytes to %s\n", h.length, (uint32_t)name, 0);
+}
+
+static void cmd_read(Vm *vm, const char *name) {
+    fs_ref_t r;
+    if (path_resolve(name, &r) != 1) { vm_printf(vm, "read: not a file\n", 0, 0, 0); return; }
+    file_header_t h;
+    if (!header_read(r.lba, &h)) { vm_printf(vm, "read: dangling link\n", 0, 0, 0); return; }
+    static uint8_t fbuf[64 * 1024];
+    int n = file_read_data(r.lba, &h, fbuf, sizeof(fbuf));
+    for (int i = 0; i < n; i++) vm_putc(vm, fbuf[i]);
+    vm_printf(vm, "\n(%d bytes, %d links)\n", n, h.link_count, 0);
+}
+
+static void cmd_link(Vm *vm, const char *src, const char *dst) {
+    fs_ref_t r;
+    if (path_resolve(src, &r) != 1) { vm_printf(vm, "link: no such file\n", 0, 0, 0); return; }
+    file_header_t h;
+    header_read(r.lba, &h);
+    h.link_count++;
+    header_write(r.lba, &h, 0);   /* NOTE: rewrites header, keeps inline data */
+    dir_insert(cwd_lba, dst, DIRENT_FILE, r.lba);
+    vm_printf(vm, "linked; %s now has %d links\n", (uint32_t)dst, h.link_count, 0);
+}
+
+static void cmd_copy(Vm *vm, const char *src, const char *dst) {
+    fs_ref_t r;
+    if (path_resolve(src, &r) != 1) { vm_printf(vm, "copy: no such file\n", 0, 0, 0); return; }
+    file_header_t h;
+    if (!header_read(r.lba, &h)) { vm_printf(vm, "copy: dangling\n", 0, 0, 0); return; }
+    static uint8_t fbuf[64 * 1024];
+    int n = file_read_data(r.lba, &h, fbuf, sizeof(fbuf));
+    cmd_write(vm, dst, (const char *)fbuf); (void)n;
+}
+
+static void free_file_data(uint32_t lba) {
+    file_header_t h;
+    if (!header_read(lba, &h)) return;
+    extents_free(&h);
+    h.magic = 0;                   /* dangling marker */
+    header_write(lba, &h, 0);
+    block_free(lba);
+}
+
+static void cmd_delete(Vm *vm, const char *name, BOOL force_data) {
+    fs_ref_t r;
+    if (path_resolve(name, &r) != 1) { vm_printf(vm, "delete: no such file\n", 0, 0, 0); return; }
+    file_header_t h;
+    if (!header_read(r.lba, &h)) { vm_printf(vm, "delete: dangling\n", 0, 0, 0); return; }
+    dir_remove(cwd_lba, name);
+    if (force_data) {
+        int orphans = (int)h.link_count - 1;
+        free_file_data(r.lba);
+        vm_printf(vm, "destroyed data; %d other link(s) now dangling\n", orphans > 0 ? orphans : 0, 0, 0);
+    } else {
+        h.link_count--;
+        if (h.link_count == 0) free_file_data(r.lba);
+        else header_write(r.lba, &h, 0);
+        vm_printf(vm, "deleted; %d link(s) left\n", h.link_count, 0, 0);
+    }
+    bitmap_save();
+}
+
+static BOOL move_link(const char *name, uint32_t to_dir) {
+    fs_ref_t r;
+    if (path_resolve(name, &r) == 0) return false;
+    dir_remove(cwd_lba, name);
+    dir_insert(to_dir, name, r.type, r.lba);
+    return true;
+}
+
+static uint32_t trash_lba(void) {
+    fs_ref_t r;
+    path_resolve("/.trash", &r);
+    return r.lba;
+}
+static uint32_t archive_lba(void) {
+    fs_ref_t r;
+    path_resolve("/.archive", &r);
+    return r.lba;
+}
+
+static void cmd_defrag(Vm *vm, BOOL dry) {
+    uint32_t examined = 0, rewritten = 0, moved = 0;
+    uint32_t lba = sb.root_lba;
+    static uint8_t fbuf[64 * 1024];
+    while (lba) {
+        dir_read(lba, &dbuf);
+        dir_block_t snapshot = dbuf;      /* dbuf reused below */
+        for (int i = 0; i < snapshot.count; i++) {
+            dir_entry_t *e = &snapshot.entries[i];
+            if (e->type != DIRENT_FILE) continue;
+            examined++;
+            file_header_t h;
+            if (!header_read(e->lba, &h)) continue;
+            if (h.extent_count <= 1) continue;   /* contiguous already */
+            if (dry) { rewritten++; moved += h.extent_count; continue; }
+            int n = file_read_data(e->lba, &h, fbuf, sizeof(fbuf));
+            extents_free(&h);
+            if (!extents_alloc(&h, h.length)) { vm_printf(vm, "defrag: no space\n", 0, 0, 0); return; }
+            /* rewrite header + inline data (anchored first block) */
+            uint32_t inline_len = h.length < FS_INLINE_DATA ? h.length : FS_INLINE_DATA;
+            memcpy(blkbuf, &h, sizeof(h));
+            memcpy(blkbuf + 1024, fbuf, FS_INLINE_DATA);
+            write_block(e->lba, blkbuf);
+            uint32_t done = inline_len;
+            for (uint32_t ext = 0; ext < h.extent_count; ext++)
+                for (uint32_t b = 0; b < h.extents[ext].blocks && done < h.length; b++) {
+                    uint32_t chunk = h.length - done;
+                    if (chunk > FS_BLOCK_SIZE) chunk = FS_BLOCK_SIZE;
+                    memset(filebuf, 0, sizeof(filebuf));
+                    memcpy(filebuf, fbuf + done, chunk);
+                    write_block(h.extents[ext].lba + b * FS_BLOCK_SECT, filebuf);
+                    done += chunk;
+                }
+            rewritten++; moved += h.extent_count;
+            (void)n;
+        }
+        lba = snapshot.chain_next_lba;
+    }
+    bitmap_save();
+    vm_printf(vm, "defrag: %d files, %d rewritten, %d extents%s\n",
+              examined, rewritten, moved, (uint32_t)(dry ? " (dry)" : ""));
+}
+
+static void cmd_debug(Vm *vm, const char *sub) {
+    if (strncmp2(sub, "stat", 8) == 0) {
+        vm_printf(vm, "KOS-FS v%d: %d blocks, %d free, cwd=%s\n",
+                  sb.version, sb.block_count, sb.free_blocks, (uint32_t)cwd_name);
+    } else if (strncmp2(sub, "bitmap", 8) == 0) {
+        for (uint32_t b = 0; b < 64; b++)
+            vm_printf(vm, "%d", bitmap_get(b) ? 1 : 0, 0, 0);
+        vm_printf(vm, "  (first 64 blocks)\n", 0, 0, 0);
+    } else if (strncmp2(sub, "check", 8) == 0) {
+        uint32_t lba = sb.root_lba;
+        int dangling = 0;
+        while (lba) {
+            dir_read(lba, &dbuf);
+            dir_block_t snap = dbuf;
+            for (int i = 0; i < snap.count; i++) {
+                if (snap.entries[i].type != DIRENT_FILE) continue;
+                file_header_t h;
+                if (!header_read(snap.entries[i].lba, &h)) { dangling++; continue; }
+                vm_printf(vm, "%s: ok (%d links)\n", (uint32_t)snap.entries[i].name, h.link_count, 0);
+            }
+            lba = snap.chain_next_lba;
+        }
+        vm_printf(vm, "check: %d dangling link(s)\n", dangling, 0, 0);
+    } else {
+        vm_printf(vm, "debug: stat | bitmap | check   (fix/trace TODO)\n", 0, 0, 0);
+    }
+}
+
+/* ================= shell ================= */
+
+void vm_exec_shell(Vm *vm, const char *line) {
+    char argv[8][24];
+    int argc = 0, wi = 0;
+    for (const char *p = line; *p && argc < 8; p++) {
+        if (*p == ' ') { if (wi) { argv[argc][wi] = 0; argc++; wi = 0; } }
+        else if (wi < 23) argv[argc][wi++] = *p;
+    }
+    if (wi) { argv[argc][wi] = 0; argc++; }
+    if (!argc) return;
+
+    const char *cmd = argv[0];
+    if (!strncmp2(cmd, "help", 8)) {
+        vm_write(vm, "Commands: ls [path] cd dir read f write f text.. link a b copy a b\n"
+                     "  move a dir | delete f | trash f | restore f | emptytrash | destroy f\n"
+                     "  defrag [-n] | debug stat|bitmap|check | format\n"
+                     "TODO: on-the-fly compiler hooks here (vm_exec -> import/compile/run)\n");
+    } else if (!strncmp2(cmd, "ls", 8))       { if (fs_ok) cmd_ls(vm, argc > 1 ? argv[1] : ""); else vm_printf(vm, "no disk\n", 0, 0, 0); }
+    else if (!strncmp2(cmd, "cd", 8))          { if (fs_ok) cmd_cd(vm, argc > 1 ? argv[1] : "/"); }
+    else if (!strncmp2(cmd, "read", 8))        { if (fs_ok) cmd_read(vm, argv[1]); }
+    else if (!strncmp2(cmd, "write", 8))       { if (fs_ok) cmd_write(vm, argv[1], argc > 2 ? argv[2] : ""); }
+    else if (!strncmp2(cmd, "link", 8))        { if (fs_ok) cmd_link(vm, argv[1], argv[2]); }
+    else if (!strncmp2(cmd, "copy", 8))        { if (fs_ok) cmd_copy(vm, argv[1], argv[2]); }
+    else if (!strncmp2(cmd, "move", 8))         { if (fs_ok) { fs_ref_t r; if (path_resolve(argv[2], &r) == 2 && move_link(argv[1], r.lba)) vm_printf(vm, "moved\n", 0, 0, 0); } }
+    else if (!strncmp2(cmd, "delete", 8))      { if (fs_ok) cmd_delete(vm, argv[1], false); }
+    else if (!strncmp2(cmd, "destroy", 8))     { if (fs_ok) cmd_delete(vm, argv[1], true); }
+    else if (!strncmp2(cmd, "trash", 8))       { if (fs_ok) { if (move_link(argv[1], trash_lba())) vm_printf(vm, "trashed\n", 0, 0, 0); } }
+    else if (!strncmp2(cmd, "restore", 8))      { if (fs_ok) { uint32_t t = cwd_lba; cwd_lba = trash_lba(); BOOL ok = move_link(argv[1], sb.root_lba); cwd_lba = t; if (ok) vm_printf(vm, "restored\n", 0, 0, 0); } }
+    else if (!strncmp2(cmd, "emptytrash", 8))  { if (fs_ok) { vm_printf(vm, "emptytrash: destroy each link TODO\n", 0, 0, 0); } }
+    else if (!strncmp2(cmd, "defrag", 8))      { if (fs_ok) cmd_defrag(vm, argc > 1 && argv[1][0] == '-'); }
+    else if (!strncmp2(cmd, "debug", 8))       { cmd_debug(vm, argc > 1 ? argv[1] : ""); }
+    else if (!strncmp2(cmd, "format", 8))      { sb.magic = 0; fs_mount(); vm_printf(vm, "formatted (autoformat)\n", 0, 0, 0); }
+    else vm_printf(vm, "unknown command: %s\n", (uint32_t)cmd, 0, 0);
+}
