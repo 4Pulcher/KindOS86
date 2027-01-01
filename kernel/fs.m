@@ -1,11 +1,13 @@
 /* KOS filesystem v4: bitmap allocator, chained directory listings with
  * packed variable-length names (u8 len 0..255), extent files with link
  * counts, trash/archive policy, defrag, debug/check/fix.
+ * Files get an internal MIME type detected on save (magic bytes, then a
+ * printable-text heuristic); ls/read show it.
  * Paths: '.' = root anchor + separator (".apps.Tetris"); hidden system
  * entries are typed plainly (".trash" -> root/trash), shown by ls -a.
  * Command strings are 32-bit-length strings (buffer: FS_CMD_MAX).
  * Public API: fs_file_read, fs_file_write (multi-component paths),
- * fs_mkdir (user homes ".name" with libraries/apps/binaries).
+ * fs_mkdir, fs_mime_name (user homes ".name" with libraries/apps/binaries).
  * Shell command dispatch lives here too (user commands in user.m).
  */
 #import <objc.h>
@@ -249,6 +251,59 @@ static uint32_t dir_remove(uint32_t dir_lba, const char *name) {
     return 0;
 }
 
+/* ================= MIME detection ================= */
+/* Magic bytes first, then a printable-text heuristic over the first
+ * 256 bytes (no NULs, mostly printable -> text/plain). */
+
+static uint32_t mime_detect(const uint8_t *d, uint32_t len) {
+    if (len >= 4 && d[0] == 0x7F && d[1] == 'E' && d[2] == 'L' && d[3] == 'F')
+        return MIME_ELF;
+    if (len >= 6 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G')
+        return MIME_PNG;
+    if (len >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF)
+        return MIME_JPEG;
+    if (len >= 2 && d[0] == 'B' && d[1] == 'M')
+        return MIME_BMP;
+    if (len >= 12 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' &&
+        d[8] == 'W' && d[9] == 'A' && d[10] == 'V' && d[11] == 'E')
+        return MIME_WAV;
+    if (len >= 4 && d[0] == 'P' && d[1] == 'K' && d[2] == 0x03 && d[3] == 0x04)
+        return MIME_ZIP;
+    if (len >= 6 && d[0] == 'u' && d[1] == 's' && d[2] == 't' && d[3] == 'a' && d[4] == 'r')
+        return MIME_TAR;
+    if (len >= 7 && d[0] == '#' && d[1] == 'i' && d[2] == 'm' && d[3] == 'p' &&
+        d[4] == 'o' && d[5] == 'r' && d[6] == 't')
+        return MIME_OBJC;
+    if (len >= 8 && d[0] == '#' && d[1] == 'i' && d[2] == 'n' && d[3] == 'c' &&
+        d[4] == 'l' && d[5] == 'u' && d[6] == 'd' && d[7] == 'e')
+        return MIME_C;
+    uint32_t n = len < 256 ? len : 256;
+    uint32_t printable = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t c = d[i];
+        if (c == 0) return MIME_BIN;                    /* NUL -> binary */
+        if (c >= 32 || c == '\n' || c == '\t' || c == '\r') printable++;
+    }
+    return printable * 4 >= n * 3 ? MIME_TEXT : MIME_BIN;
+}
+
+const char *fs_mime_name(uint32_t mime) {
+    switch (mime) {
+    case MIME_TEXT: return "text/plain";
+    case MIME_C:    return "text/x-c";
+    case MIME_OBJC: return "text/x-objc";
+    case MIME_ELF:  return "application/x-elf";
+    case MIME_PNG:  return "image/png";
+    case MIME_JPEG: return "image/jpeg";
+    case MIME_BMP:  return "image/bmp";
+    case MIME_WAV:  return "audio/wav";
+    case MIME_ZIP:  return "application/zip";
+    case MIME_TAR:  return "application/x-tar";
+    case MIME_BIN:  return "application/octet-stream";
+    }
+    return "unknown";
+}
+
 /* ================= file headers ================= */
 
 static BOOL header_read(uint32_t lba, file_header_t *h) {
@@ -405,6 +460,7 @@ BOOL fs_file_write(const char *path, const char *data, uint32_t len) {
     memset(&h, 0, sizeof(h));
     h.magic = FS_MAGIC_FILE; h.version = FS_VERSION;
     h.link_count = 1; h.length = len;
+    h.mime = mime_detect((const uint8_t *)data, len);   /* sniffed on save */
     if (!extents_alloc(&h, len)) return false;
     uint32_t lba;
     if (block_alloc(&lba) < 0) { extents_free(&h); return false; }
@@ -503,12 +559,14 @@ static void cmd_ls(Vm *vm, const char *path, BOOL all) {
             if ((e->flags & DIRENT_HIDDEN) && !all) continue;   /* visibility */
             const char *kind2 = (e->type == DIRENT_DIR) ? "<DIR>" :
                                (e->type == DIRENT_FILE) ? "FILE " : "?";
-            const char *hid = (e->flags & DIRENT_HIDDEN) ? " (hidden)" : "";
+            /* third column: MIME for files, (hidden) for hidden dirs */
+            const char *third = "";
             file_header_t h;
-            if (e->type == DIRENT_FILE && !header_read(e->lba, &h))
-                vm_printf(vm, "%s %s (dangling)%s\n", (uint32_t)kind2, (uint32_t)e->name, (uint32_t)hid);
-            else
-                vm_printf(vm, "%s %s%s\n", (uint32_t)kind2, (uint32_t)e->name, (uint32_t)hid);
+            if (e->type == DIRENT_FILE) {
+                if (!header_read(e->lba, &h)) third = "(dangling)";
+                else third = fs_mime_name(h.mime);
+            } else if (e->flags & DIRENT_HIDDEN) third = "(hidden)";
+            vm_printf(vm, "%s %s %s\n", (uint32_t)kind2, (uint32_t)e->name, (uint32_t)third);
         }
         lba = dc.chain;
     }
@@ -523,8 +581,10 @@ static void cmd_cd(Vm *vm, const char *path) {
 }
 
 static void cmd_write(Vm *vm, const char *name, const char *text) {
-    if (fs_file_write(name, text, strlen(text)))
-        vm_printf(vm, "wrote %d bytes to %s\n", strlen(text), (uint32_t)name, 0);
+    uint32_t len = strlen(text);
+    if (fs_file_write(name, text, len))
+        vm_printf(vm, "wrote %d bytes to %s (%s)\n", len, (uint32_t)name,
+                  (uint32_t)fs_mime_name(mime_detect((const uint8_t *)text, len)));
     else
         vm_printf(vm, "write failed\n", 0, 0, 0);
 }
@@ -537,7 +597,8 @@ static void cmd_read(Vm *vm, const char *name) {
     static uint8_t fbuf[64 * 1024];
     int n = file_read_data(r.lba, &h, fbuf, sizeof(fbuf));
     for (int i = 0; i < n; i++) vm_putc(vm, fbuf[i]);
-    vm_printf(vm, "\n(%d bytes, %d links)\n", n, h.link_count, 0);
+    vm_printf(vm, "\n(%s: %d bytes, %d links)\n",
+              (uint32_t)fs_mime_name(h.mime), n, h.link_count);
 }
 
 static void cmd_link(Vm *vm, const char *src, const char *dst) {
@@ -711,6 +772,7 @@ void vm_exec_shell(Vm *vm, const char *line) {
                      "Paths: '.' = root + separator (.apps.Tetris = root/apps/Tetris)\n"
                      "    names 0-255 chars | hidden system dirs: ls -a\n"
                      "    '..' parent TODO | '/' sum-up (myDocuments.PDF/TXT.*) TODO\n"
+                     "Files carry a MIME type, detected on save: shown by ls/read\n"
                      "Each user has a home: .name with .name.libraries/apps/binaries\n"
                      "Sessions are per-VM: start name pass | stop (login/logout\n"
                      "    work as aliases; re-start hands over to the new user)\n"

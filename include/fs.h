@@ -1,6 +1,6 @@
 #ifndef KOS_FS_H
 #define KOS_FS_H
-/* KOS on-disk format v4
+/* KOS on-disk format v4 (+ MIME)
  *
  * Disk layout (512-byte sectors; 1 block = 8 sectors = 4096 bytes):
  *   sector 1            superblock
@@ -23,9 +23,14 @@
  * Each user gets a home ".name" (hidden dir at root) containing
  * libraries/apps/binaries.
  *
+ * Files carry an internal MIME type (detected on save, shown by
+ * ls/read): magic bytes first, then a printable-text heuristic.
+ *
  * File block (4KB): 1KB header + 3KB inline data (first/only extent).
  *   Larger files chain through the extent list in the header.
  *   First block is ANCHORED (defrag never moves it; links point at it).
+ *   Header: mime (u32) lives at byte 992 (carved from reserved space,
+ *   all other on-disk offsets unchanged).
  */
 #include <types.h>
 
@@ -47,6 +52,20 @@
 #define DIRENT_DIR  2
 
 #define DIRENT_HIDDEN   0x01          /* flags bit0: system/hidden entry */
+
+/* internal MIME codes (fs_mime_name() maps them to type strings) */
+#define MIME_UNKNOWN 0
+#define MIME_TEXT    1                /* text/plain */
+#define MIME_C       2                /* text/x-c */
+#define MIME_OBJC    3                /* text/x-objc */
+#define MIME_ELF     4                /* application/x-elf */
+#define MIME_PNG     5                /* image/png */
+#define MIME_JPEG    6                /* image/jpeg */
+#define MIME_BMP     7                /* image/bmp */
+#define MIME_WAV     8                /* audio/wav */
+#define MIME_ZIP     9                /* application/zip */
+#define MIME_TAR     10               /* application/x-tar */
+#define MIME_BIN     11               /* application/octet-stream */
 
 #define FS_MAX_EXTENTS 120
 #define FS_INLINE_DATA 3072
@@ -75,7 +94,8 @@ typedef struct {
     uint32_t modified;
     uint32_t extent_count;
     extent_t  extents[FS_MAX_EXTENTS];
-    uint8_t   reserved[1024 - 32 - FS_MAX_EXTENTS * 8]; /* pad header to 1KB */
+    uint32_t  mime;            /* MIME_* code; byte offset 992 in the block */
+    uint8_t   reserved[1024 - 32 - FS_MAX_EXTENTS * 8 - 4]; /* pad to 1KB */
 } file_header_t;               /* header occupies block[0..1024]; data at 1024.. */
 
 void fs_mount(void);           /* init + autoformat if blank disk */
@@ -85,4 +105,5 @@ int  fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz);   /* bytes or
 BOOL fs_file_write(const char *path, const char *data, uint32_t len); /* create/overwrite */
 BOOL fs_mkdir(const char *path, int hidden);  /* create dir ('.'-path; true if exists */
                                              /* as a dir afterwards) */
+const char *fs_mime_name(uint32_t mime);      /* MIME_* -> type string */
 #endif
