@@ -447,7 +447,8 @@ static void cmd_ls(Vm *vm, const char *path, BOOL all) {
             const char *kind2 = (e->type == DIRENT_DIR) ? "<DIR>" :
                                (e->type == DIRENT_FILE) ? "FILE " : "?";
             const char *hid = (e->flags & DIRENT_HIDDEN) ? " (hidden)" : "";
-            if (e->type == DIRENT_FILE && !header_read(e->lba, &(file_header_t){0}))
+            file_header_t h;
+            if (e->type == DIRENT_FILE && !header_read(e->lba, &h))
                 vm_printf(vm, "%s %s (dangling)%s\n", (uint32_t)kind2, (uint32_t)e->name, (uint32_t)hid);
             else
                 vm_printf(vm, "%s %s%s\n", (uint32_t)kind2, (uint32_t)e->name, (uint32_t)hid);

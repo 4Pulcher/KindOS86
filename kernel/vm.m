@@ -2,6 +2,7 @@
  * Same C API as vm.h; internals are ObjC classes.
  * Each VM carries its own login session (user/logged/admin ivars),
  * so one VM can be started as admin while another stays anonymous.
+ * Command input is a 32-bit-length string (buffer FS_CMD_MAX).
  */
 #import <objc.h>
 #import <types.h>
@@ -9,6 +10,7 @@
 #import <fb.h>
 #import <font.h>
 #import <vm.h>
+#import <fs.h>
 #import <timer.h>
 
 #define MAX_COLS 160
@@ -24,9 +26,9 @@
     int   cur_x, cur_y;
     int   rows, cols;
     rect_t canvas;
-    char  input[120];
-    int   input_len;
-    char  user[17];      /* per-VM session: "" when not started (FS v3: 16) */
+    char  input[FS_CMD_MAX];   /* command string: u32 length + buffer */
+    uint32_t input_len;
+    char  user[33];            /* per-VM session: "" when not started */
     BOOL  logged, admin;
 }
 - (id)initWithId:(int)n;
@@ -56,7 +58,8 @@ static BOOL cursor_on = true;
     if (self) {
         id = n;
         alive = YES;
-        cur_x = cur_y = input_len = 0;
+        cur_x = cur_y = 0;
+        input_len = 0;
         memset(cells, 0, sizeof(cells));
         user[0] = 0;
         logged = NO; admin = NO;
@@ -115,7 +118,7 @@ static BOOL cursor_on = true;
 }
 
 - (void)inputChar:(char)c {
-    if (input_len < (int)sizeof(input) - 1) {
+    if (input_len < sizeof(input) - 1) {
         input[input_len++] = c;
         [self putchar:c];
     }
@@ -200,7 +203,7 @@ int  vm_user_admin(Vm *vm)       { return ((TTerminal *)vm)->logged && ((TTermin
 void vm_set_user(Vm *vm, const char *name, int adm, int logged_in) {
     TTerminal *t = (TTerminal *)vm;
     memset(t->user, 0, sizeof(t->user));
-    for (int i = 0; i < 16 && name && name[i]; i++) t->user[i] = name[i];
+    for (int i = 0; i < 32 && name && name[i]; i++) t->user[i] = name[i];
     t->admin  = adm ? YES : NO;
     t->logged = logged_in ? YES : NO;
 }
@@ -333,7 +336,7 @@ void vm_system_init(void) {
     vm_printf(first, "Super+Tab flip | Super+Home new | Super+Insert split | "
                      "Super+End close | Super+Delete kill\n", 0, 0, 0);
     vm_printf(first, "Type 'help'. Paths: '.' = root + separator "
-                     "(.apps.Tetris); ls -a shows hidden system dirs\n", 0, 0, 0);
+                     "(.apps.Tetris); names 0-255; ls -a shows hidden\n", 0, 0, 0);
     vm_printf(first, "Sessions are per-VM: start name pass | stop | "
                      "handover to/from vm\n", 0, 0, 0);
     vm_printf(first, "vm%d> ", ((TTerminal *)first)->id, 0, 0);

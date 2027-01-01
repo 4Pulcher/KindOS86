@@ -2,7 +2,7 @@
  * Sessions are PER-VM: each terminal VM starts/stops its own user.
  * Commands: start (login), stop (logout), whoami, users, useradd, passwd,
  *           install, apps, handover to/from.
- * User names up to 16 chars (FS v3); stored in root file USERS (".USERS").
+ * User names up to 32 chars; tokens up to 255 (FS v4 command strings).
  * install is admin-gated by the ACTING VM's session.
  * TODO: the "run" hook for installed apps waits for the on-the-fly compiler.
  */
@@ -15,17 +15,18 @@
 
 #define USERS_FILE  ".USERS"      /* root file USERS (leading '.' anchors root) */
 #define MAX_USERS   16
+#define UNAME_MAX   32
 #define MAX_APPS    8
 #define APP_BUF_SZ  (512 * 1024)
 
-typedef struct { char name[17]; uint32_t hash; int admin; } user_t;
+typedef struct { char name[UNAME_MAX + 1]; uint32_t hash; int admin; } user_t;
 static user_t users[MAX_USERS];
 static int    user_count = 0;
 
 /* RAM system area for installed binaries */
 static uint8_t app_buf[APP_BUF_SZ];
 static uint32_t app_used = 0;
-typedef struct { char name[17]; uint8_t *data; uint32_t len; } app_t;
+typedef struct { char name[FS_NAME_MAX + 1]; uint8_t *data; uint32_t len; } app_t;
 static app_t apps[MAX_APPS];
 static int   app_count = 0;
 
@@ -68,10 +69,10 @@ static uint8_t ubuf[4096];
 
 static void users_save(void) {
     uint32_t off = 0;
-    for (int i = 0; i < user_count && off < sizeof(ubuf) - 48; i++) {
+    for (int i = 0; i < user_count && off < sizeof(ubuf) - 64; i++) {
         const char *nm = users[i].name;
         uint32_t l = 0;
-        while (nm[l] && off + l < sizeof(ubuf) - 48) { ubuf[off + l] = (uint8_t)nm[l]; l++; }
+        while (nm[l] && off + l < sizeof(ubuf) - 64) { ubuf[off + l] = (uint8_t)nm[l]; l++; }
         off += l;
         off += (uint32_t)sprintf_local((char *)ubuf + off, " %x %c\n",
                                        users[i].hash, users[i].admin ? 'A' : 'U');
@@ -109,7 +110,7 @@ static void users_load(void) {
         if (tok[0] && tok[1]) {
             user_t *u = &users[user_count++];
             memset(u->name, 0, sizeof(u->name));
-            for (int k = 0; k < 16 && tok[0][k]; k++) u->name[k] = tok[0][k];
+            for (int k = 0; k < UNAME_MAX && tok[0][k]; k++) u->name[k] = tok[0][k];
             u->hash = 0;
             for (const char *h = tok[1]; *h; h++) {
                 int d = (*h >= '0' && *h <= '9') ? *h - '0' :
@@ -127,12 +128,12 @@ void user_init(void) {
 
 /* ================= command handling ================= */
 
-/* up to 6 tokens: handover to <vm> <name> <pass> */
-static int tok_args(const char *line, char argv[6][24]) {
+/* up to 6 tokens, each up to 255 chars (handover to <vm> <name> <pass>) */
+static int tok_args(const char *line, char argv[6][FS_NAME_MAX + 1]) {
     int argc = 0, wi = 0;
     for (const char *p = line; *p && argc < 6; p++) {
         if (*p == ' ') { if (wi) { argv[argc][wi] = 0; argc++; wi = 0; } }
-        else if (wi < 23) argv[argc][wi++] = *p;
+        else if (wi < FS_NAME_MAX) argv[argc][wi++] = *p;
     }
     if (wi) { argv[argc][wi] = 0; argc++; }
     return argc;
@@ -145,7 +146,7 @@ static user_t *find_user(const char *name) {
 }
 
 int user_cmd(Vm *vm, const char *line) {
-    char argv[6][24];
+    char argv[6][FS_NAME_MAX + 1];
     int argc = tok_args(line, argv);
     if (argc < 1) return 0;
     const char *cmd = argv[0];

@@ -7,7 +7,7 @@
 /* user/admin management (kernel/user.m)
  * Users are stored as lines in USERS at root (path ".USERS"):
  *   "name fnv1a_hash F", F = 'A' (admin) or 'U' (user).
- * Default admin: root/admin. User names up to 16 chars.
+ * Default admin: root/admin. User names up to 32 chars.
  * Sessions are PER-VM: every terminal VM has its own login state.
  *   start = login, stop = logout (login/logout still work as aliases).
  *   start while already started hands the VM over to the new user
