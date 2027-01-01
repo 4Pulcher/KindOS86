@@ -174,6 +174,7 @@ static user_t *find_user(const char *name) {
 
 int user_cmd(Vm *vm, const char *line) {
     char argv[6][FS_NAME_MAX + 1];
+    memset(argv, 0, sizeof(argv));   /* missing args are empty strings, not wild pointers */
     int argc = tok_args(line, argv);
     if (argc < 1) return 0;
     const char *cmd = argv[0];
@@ -214,6 +215,13 @@ int user_cmd(Vm *vm, const char *line) {
         vm_set_user(vm, "", 0, 0);
         vm_printf(vm, "stopped (other VMs unaffected)\n", 0, 0, 0);
         return 1;
+    }
+    /* handover usage guard: argv[1] must exist before we strcmp it */
+    if (strcmp(cmd, "handover") == 0) {
+        if (argc < 2 || (strcmp(argv[1], "to") != 0 && strcmp(argv[1], "from") != 0)) {
+            vm_printf(vm, "usage: handover to vm# name password | handover from vm# password\n", 0, 0, 0);
+            return 1;
+        }
     }
     /* handover to <vm#> <name> <pass>: start user <name> in VM#<vm#>.
      * The RECEIVER's password proves the identity installed there.

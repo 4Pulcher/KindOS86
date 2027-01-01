@@ -79,7 +79,7 @@ static void fix_class_ivars(objc_class_t *cls) {
         pos = (pos + a - 1) & ~(a - 1);
         **offp = pos;
         pos += size;
-        ent += list->entsizeAndFlags;
+        ent += list->entsizeAndFlags & 0xFFFFu;   /* flags live in the high bits */
     }
     ro->instanceSize = pos;
 }
