@@ -1,5 +1,5 @@
 # KOS — Objective-C edition, 32-bit x86
-# Needs: clang (ObjC capable), GNU make,
+# Needs: clang (ObjC capable), GNU make, python3,
 # grub-pc-bin + xorriso + mtools for the ISO, qemu-system-x86 to run.
 CC      ?= clang
 LD      ?= ld
@@ -13,6 +13,8 @@ OBJS = boot.o kernel/stubs.o kernel/kmain.o kernel/gdt.o kernel/idt.o \
        kernel/timer.o kernel/kbd.o kernel/mouse.o kernel/fb.o \
        kernel/font.o kernel/string.o kernel/ata.o kernel/fs.o \
        kernel/user.o kernel/vm.o runtime/objc_msgSend.o runtime/objcrt.o
+
+DEV ?= disk.img
 
 all: kernel.elf
 
@@ -40,7 +42,13 @@ iso: kernel.elf
 run: iso disk.img
 	qemu-system-i386 -cdrom kos.iso -hda disk.img -m 128M -vga std
 
+install: all
+	python3 tools/kindos.py install $(DEV)
+
+update: all
+	python3 tools/kindos.py update $(DEV)
+
 clean:
 	rm -f $(OBJS) kernel.elf kos.iso
 
-.PHONY: all iso run clean
+.PHONY: all iso run clean install update
