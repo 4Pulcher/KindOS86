@@ -1,16 +1,23 @@
 #ifndef KOS_FS_H
 #define KOS_FS_H
-/* KOS on-disk format (frozen spec)
+/* KOS on-disk format v3
  *
  * Disk layout (512-byte sectors; 1 block = 8 sectors = 4096 bytes):
- *   sector 0..          kernel image (plain, needed to boot)
  *   sector 1            superblock
  *   bitmap_lba           free-space bitmap, 1 bit per block
  *   root_lba             root directory listing
+ *   (kernel boots from the GRUB ISO; a copy lives as .kernel.KERNEL)
  *
- * Directory listing block (4KB): 254 entries of 16 bytes,
- *   slot info at 4064: count (u16), chain_next_lba (u32).
- *   Entries kept sorted by name -> binary-searchable; 255th "slot" = chain.
+ * Directory listing block (4KB): 170 entries of 24 bytes,
+ *   slot info at 4080: count (u16), chain_next_lba (u32).
+ *   Entries kept sorted by name; chain continues in a fresh block.
+ *
+ * Names: up to 16 plain chars. The '.' in a PATH is the root anchor and
+ * the separator, NOT part of names: ".apps.Tetris" = root/apps/Tetris,
+ * "myDocuments.PDF" = <cwd>/myDocuments/PDF.
+ * Hidden (system) entries carry flags bit0: typed by plain name
+ * (".trash" = root/trash), invisible to ls unless "ls -a".
+ * '/' is reserved as the sum-up operator (myDocuments.PDF/TXT.* TODO).
  *
  * File block (4KB): 1KB header + 3KB inline data (first/only extent).
  *   Larger files chain through the extent list in the header.
@@ -24,11 +31,16 @@
 
 #define FS_MAGIC_SUPER  0x4B4F5342u   /* "KOSB" */
 #define FS_MAGIC_FILE   0x4B4F5346u   /* "KOSF" */
-#define FS_VERSION      2
+#define FS_VERSION      3
+
+#define FS_NAME_LEN     16
+#define FS_DIR_ENTRIES  170           /* 170 * 24 + 8 info = 4088, pad 4096 */
 
 #define DIRENT_FREE 0
 #define DIRENT_FILE 1
 #define DIRENT_DIR  2
+
+#define DIRENT_HIDDEN   0x01          /* flags bit0: system/hidden entry */
 
 #define FS_MAX_EXTENTS 120
 #define FS_INLINE_DATA 3072
@@ -43,19 +55,19 @@ typedef struct {
 } superblock_t;                /* fits in sector 1 */
 
 typedef struct {
-    char     name[8];          /* 8.0 names */
-    uint8_t  type;             /* DIRENT_* */
-    uint8_t  flags;
-    uint32_t lba;              /* first-block sector LBA */
+    char     name[FS_NAME_LEN]; /* plain name, NUL-padded */
+    uint32_t lba;                /* first-block sector LBA */
+    uint8_t  type;               /* DIRENT_* */
+    uint8_t  flags;              /* bit0: DIRENT_HIDDEN */
     uint16_t pad;
-} dir_entry_t;                 /* 16 bytes, 254 per listing block */
+} dir_entry_t;                 /* 24 bytes, 170 per listing block */
 
 typedef struct {
-    dir_entry_t entries[254];  /* 0..253; sorted by name */
+    dir_entry_t entries[FS_DIR_ENTRIES];
     uint16_t    count;
     uint16_t    pad;
-    uint32_t    chain_next_lba; /* 0 = end: the 255th slot */
-    uint8_t     reserved[24];  /* pad to 4096 */
+    uint32_t    chain_next_lba; /* 0 = end of the chain */
+    uint8_t     reserved[8];    /* pad to 4096 */
 } dir_block_t;
 
 typedef struct {
