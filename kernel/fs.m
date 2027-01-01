@@ -688,6 +688,46 @@ static uint32_t archive_lba(void) {
     return r.lba;
 }
 
+/* empty a directory: destroy every FILE link in it (link-count aware,
+ * same semantics as delete); sub-directories are kept. The root itself
+ * is refused: emptying it would tear down the whole system. */
+static void cmd_empty(Vm *vm, const char *path) {
+    if (!path[0]) { vm_printf(vm, "usage: empty directory | emptytrash\n", 0, 0, 0); return; }
+    fs_ref_t r;
+    r.lba = 0;
+    if (path_resolve(path, &r) != 2) { vm_printf(vm, "empty: no such directory\n", 0, 0, 0); return; }
+    if (r.lba == sb.root_lba) { vm_printf(vm, "empty: refusing to empty the root directory\n", 0, 0, 0); return; }
+    static char names[FS_DIR_MAX_ENTS][FS_NAME_MAX + 1];
+    uint32_t files = 0, dangling = 0, dirs = 0;
+    uint32_t lba = r.lba;
+    while (lba) {
+        dir_load(lba, &dc_snap);                  /* snapshot: dc is reused below */
+        uint32_t chain = dc_snap.chain;
+        uint32_t cnt = dc_snap.count;
+        for (uint32_t i = 0; i < cnt; i++) {
+            strcpy(names[i], dc_snap.ents[i].name);   /* survive dc churn */
+            if (dc_snap.ents[i].type != DIRENT_FILE) dirs++;
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (!names[i][0]) continue;
+            dir_ent_t e;
+            if (!dir_find(r.lba, names[i], 0, 0, &e) || e.type != DIRENT_FILE) continue;
+            file_header_t h;
+            if (header_read(e.lba, &h)) {
+                h.link_count--;
+                if (h.link_count == 0) free_file_data(e.lba);
+                else header_write(e.lba, &h, 0);
+            } else dangling++;
+            dir_remove(r.lba, names[i]);
+            files++;
+        }
+        lba = chain;
+    }
+    bitmap_save();
+    vm_printf(vm, "emptied: %d file(s) destroyed, %d dangling, %d subdir(s) kept\n",
+              files, dangling, dirs);
+}
+
 static void cmd_defrag(Vm *vm, BOOL dry) {
     uint32_t examined = 0, rewritten = 0, moved = 0;
     uint32_t lba = sb.root_lba;
@@ -809,10 +849,11 @@ void vm_exec_shell(Vm *vm, const char *line) {
     else if (!strncmp2(cmd, "destroy", 8))     { if (fs_ok) cmd_delete(vm, argv[1], true); }
     else if (!strncmp2(cmd, "trash", 8))       { if (fs_ok) { if (move_link(argv[1], trash_lba())) vm_printf(vm, "trashed\n", 0, 0, 0); } }
     else if (!strncmp2(cmd, "restore", 8))      { if (fs_ok) { uint32_t t = cwd_lba; cwd_lba = trash_lba(); BOOL ok = move_link(argv[1], sb.root_lba); cwd_lba = t; if (ok) vm_printf(vm, "restored\n", 0, 0, 0); } }
-    else if (!strncmp2(cmd, "emptytrash", 8))  { if (fs_ok) { vm_printf(vm, "emptytrash: destroy each link TODO\n", 0, 0, 0); } }
+    else if (!strncmp2(cmd, "emptytrash", 8))  { if (fs_ok) cmd_empty(vm, ".trash"); }
+    else if (!strncmp2(cmd, "empty", 8))       { if (fs_ok) cmd_empty(vm, argv[1]); }
     else if (!strncmp2(cmd, "defrag", 8))      { if (fs_ok) cmd_defrag(vm, argc > 1 && argv[1][0] == '-'); }
     else if (!strncmp2(cmd, "debug", 8))       { cmd_debug(vm, argc > 1 ? argv[1] : ""); }
     else if (!strncmp2(cmd, "format", 8))      { sb.magic = 0; fs_mount(); vm_printf(vm, "formatted (autoformat)\n", 0, 0, 0); }
-    else if (user_cmd(vm, line))               { /* handled by user.m: start/stop/handover/users/install/apps */ }
-    else vm_printf(vm, "unknown command: %s\n", (uint32_t)cmd, 0, 0);
-}
+    else if (user_cmd(vm, line))               { /* handled by user.m: s
+
+... [Content truncated]
