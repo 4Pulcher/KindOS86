@@ -2,6 +2,7 @@
 #include <types.h>
 #include <io.h>
 #include <idt.h>
+#include <timer.h>
 #include <vm.h>
 
 #define SC_TAB   0x0F
@@ -36,6 +37,7 @@ static void chord(int code) {
 }
 
 static void kbd_irq(void) {
+    if (!(inb(0x64) & 1)) return;   /* spurious IRQ (key already consumed) */
     uint8_t sc = inb(0x60);
     if (sc == 0xE0) { ext_prefix = 1; return; }
     int release = sc & 0x80;
@@ -55,6 +57,23 @@ static void kbd_irq(void) {
     if (code == SC_ENTER) vm_input_enter(vm);
     else if (code == SC_BKSP) vm_input_backspace(vm);
     else if (code < 128 && sc_ascii[code]) vm_input_char(vm, sc_ascii[code]);
+}
+
+/* Blocking single-key read for interactive shell prompts (fs.m: empty).
+ * Called from inside the keyboard IRQ: IRQ1 stays in-service at the
+ * PIC until the handler returns, so keys typed during the wait queue
+ * in the controller and we poll them here. Only make codes with a
+ * translation are returned; timeout (30 s) returns 0 = "no". */
+int kbd_wait_key(void) {
+    uint32_t deadline = timer_ticks() + 3000;   /* 30 s at 100 Hz */
+    while ((int32_t)(deadline - timer_ticks()) > 0) {
+        if (!(inb(0x64) & 1)) continue;         /* nothing yet */
+        uint8_t sc = inb(0x60);
+        if (sc == 0xE0) continue;                /* extended prefix: skip pair */
+        if (sc & 0x80) continue;                /* release */
+        if (sc < 128 && sc_ascii[sc]) return sc_ascii[sc];
+    }
+    return 0;
 }
 
 void keyboard_init(void) {

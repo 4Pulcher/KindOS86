@@ -169,6 +169,7 @@ static void dir_new_block(uint32_t lba) {
 }
 
 int strncmp2(const char *a, const char *b, int n);
+int kbd_wait_key(void);          /* blocking key read for shell prompts (kbd.c) */
 
 /* find entry by name across the chain; copies match into *out_ent */
 static BOOL dir_find(uint32_t dir_lba, const char *name,
@@ -688,44 +689,159 @@ static uint32_t archive_lba(void) {
     return r.lba;
 }
 
-/* empty a directory: destroy every FILE link in it (link-count aware,
- * same semantics as delete); sub-directories are kept. The root itself
- * is refused: emptying it would tear down the whole system. */
-static void cmd_empty(Vm *vm, const char *path) {
-    if (!path[0]) { vm_printf(vm, "usage: empty directory | emptytrash\n", 0, 0, 0); return; }
-    fs_ref_t r;
-    r.lba = 0;
-    if (path_resolve(path, &r) != 2) { vm_printf(vm, "empty: no such directory\n", 0, 0, 0); return; }
-    if (r.lba == sb.root_lba) { vm_printf(vm, "empty: refusing to empty the root directory\n", 0, 0, 0); return; }
-    static char names[FS_DIR_MAX_ENTS][FS_NAME_MAX + 1];
-    uint32_t files = 0, dangling = 0, dirs = 0;
-    uint32_t lba = r.lba;
+/* ================= empty: destroy directory contents ================= */
+/* empty [flags] dir
+ *  -files        destroy only file links (default when no selector given)
+ *  -directories  destroy directories AND everything inside them
+ *  -recursive    descend into subdirectories (-files: the whole subtree's
+ *                files die, directories are kept)
+ *  -null         overwrite freed blocks with zeros before releasing them
+ *                (surviving hard links read zeros, not stale data)
+ *  -force        allow emptying the root directory
+ *  -confirm      do NOT ask one-by-one; without it each item asks y/N
+ *                (approving a directory implies consent for its subtree)
+ * emptytrash = empty .trash
+ */
+
+#define EMPTY_FILES    0x01
+#define EMPTY_DIRS    0x02
+#define EMPTY_RECUR   0x04
+#define EMPTY_NULL    0x08
+#define EMPTY_FORCE   0x10
+#define EMPTY_CONFIRM 0x20
+#define EMPTY_MAXDEPTH 8
+
+/* ask y/N in the VM; timeout or anything but y/Y counts as no */
+static BOOL empty_ask(Vm *vm, const char *what, const char *name) {
+    vm_printf(vm, "%s %s? [y/N] ", (uint32_t)what, (uint32_t)name, 0);
+    int k = kbd_wait_key();
+    char c = (k == 'y' || k == 'Y') ? 'y' : 'n';
+    vm_putc(vm, c);
+    vm_putc(vm, '\n');
+    return c == 'y';
+}
+
+/* -null: zero a file's data blocks and inline area before releasing */
+static void null_file_data(uint32_t lba, file_header_t *h) {
+    memset(filebuf, 0, sizeof(filebuf));
+    for (uint32_t e = 0; e < h->extent_count; e++)
+        for (uint32_t b = 0; b < h->extents[e].blocks; b++)
+            write_block(h->extents[e].lba + b * FS_BLOCK_SECT, filebuf);
+    read_block(lba, blkbuf);
+    memset(blkbuf + 1024, 0, FS_INLINE_DATA);   /* keep the header itself */
+    write_block(lba, blkbuf);
+}
+
+/* destroy one file link in dir_lba (delete semantics + -null) */
+static int empty_file(Vm *vm, uint32_t dir_lba, const char *name, uint32_t flags) {
+    dir_ent_t e;
+    if (!dir_find(dir_lba, name, 0, 0, &e) || e.type != DIRENT_FILE) return 0;
+    if (!(flags & EMPTY_CONFIRM) && !empty_ask(vm, "destroy file", name)) return 0;
+    file_header_t h;
+    if (header_read(e.lba, &h)) {
+        h.link_count--;
+        if (flags & EMPTY_NULL) null_file_data(e.lba, &h);
+        if (h.link_count == 0) free_file_data(e.lba);
+        else header_write(e.lba, &h, 0);
+    }   /* dangling: header already gone, just unlink */
+    dir_remove(dir_lba, name);
+    return 1;
+}
+
+static uint32_t empty_recur(Vm *vm, uint32_t dir_lba, uint32_t flags, int depth);
+
+/* destroy a directory entry: its whole subtree dies (approval of the
+ * directory implies consent for everything inside), then its listing
+ * blocks are released */
+static int empty_dir_ent(Vm *vm, uint32_t dir_lba, uint32_t sub_lba,
+                         const char *name, uint32_t flags) {
+    if (!(flags & EMPTY_CONFIRM) && !empty_ask(vm, "destroy directory", name)) return 0;
+    empty_recur(vm, sub_lba,
+                (flags | EMPTY_FILES | EMPTY_DIRS | EMPTY_CONFIRM) & ~EMPTY_RECUR,
+                0);
+    dir_remove(dir_lba, name);
+    uint32_t b = sub_lba;
+    while (b) {
+        dir_load(b, &dc_snap);
+        uint32_t next = dc_snap.chain;
+        if (flags & EMPTY_NULL) {
+            memset(blkbuf, 0, FS_BLOCK_SIZE);
+            write_block(b, blkbuf);
+        }
+        block_free(b);
+        b = next;
+    }
+    return 1;
+}
+
+/* walk dir_lba (and its chain), destroying per flags; returns items */
+static uint32_t empty_recur(Vm *vm, uint32_t dir_lba, uint32_t flags, int depth) {
+    if (!dir_lba || depth > EMPTY_MAXDEPTH) return 0;
+    static char names[EMPTY_MAXDEPTH + 1][FS_DIR_MAX_ENTS][FS_NAME_MAX + 1];
+    uint32_t destroyed = 0;
+    uint32_t lba = dir_lba;
     while (lba) {
-        dir_load(lba, &dc_snap);                  /* snapshot: dc is reused below */
+        dir_load(lba, &dc_snap);                  /* snapshot: dc is reused */
         uint32_t chain = dc_snap.chain;
         uint32_t cnt = dc_snap.count;
+        for (uint32_t i = 0; i < cnt; i++)
+            strcpy(names[depth][i], dc_snap.ents[i].name);
         for (uint32_t i = 0; i < cnt; i++) {
-            strcpy(names[i], dc_snap.ents[i].name);   /* survive dc churn */
-            if (dc_snap.ents[i].type != DIRENT_FILE) dirs++;
-        }
-        for (uint32_t i = 0; i < cnt; i++) {
-            if (!names[i][0]) continue;
+            if (!names[depth][i][0]) continue;
             dir_ent_t e;
-            if (!dir_find(r.lba, names[i], 0, 0, &e) || e.type != DIRENT_FILE) continue;
-            file_header_t h;
-            if (header_read(e.lba, &h)) {
-                h.link_count--;
-                if (h.link_count == 0) free_file_data(e.lba);
-                else header_write(e.lba, &h, 0);
-            } else dangling++;
-            dir_remove(r.lba, names[i]);
-            files++;
+            if (!dir_find(dir_lba, names[depth][i], 0, 0, &e)) continue;
+            if (e.type == DIRENT_FILE) {
+                if (flags & EMPTY_FILES)
+                    destroyed += empty_file(vm, dir_lba, names[depth][i], flags);
+            } else if (e.type == DIRENT_DIR) {
+                if (flags & EMPTY_DIRS)
+                    destroyed += empty_dir_ent(vm, dir_lba, e.lba,
+                                               names[depth][i], flags);
+                else if (flags & EMPTY_RECUR)
+                    destroyed += empty_recur(vm, e.lba, flags, depth + 1);
+            }
         }
         lba = chain;
     }
+    return destroyed;
+}
+
+static void cmd_empty(Vm *vm, const char *path, uint32_t flags) {
+    if (!path[0]) {
+        vm_printf(vm, "usage: empty [-files] [-directories] [-recursive] [-null] [-force] [-confirm] dir\n", 0, 0, 0);
+        return;
+    }
+    fs_ref_t r;
+    r.lba = 0;
+    if (path_resolve(path, &r) != 2) { vm_printf(vm, "empty: no such directory\n", 0, 0, 0); return; }
+    if (r.lba == sb.root_lba && !(flags & EMPTY_FORCE)) {
+        vm_printf(vm, "empty: refusing to empty the root directory (-force to override)\n", 0, 0, 0);
+        return;
+    }
+    if (!(flags & (EMPTY_FILES | EMPTY_DIRS))) flags |= EMPTY_FILES;
+    uint32_t destroyed = empty_recur(vm, r.lba, flags, 0);
     bitmap_save();
-    vm_printf(vm, "emptied: %d file(s) destroyed, %d dangling, %d subdir(s) kept\n",
-              files, dangling, dirs);
+    vm_printf(vm, "emptied: %d item(s) destroyed\n", destroyed, 0, 0);
+}
+
+/* parse "empty -flags... path" */
+static void cmd_empty_args(Vm *vm, char argv[16][FS_NAME_MAX + 1], int argc) {
+    uint32_t flags = 0;
+    const char *path = "";
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1]) {
+            if (!strcmp(a, "-files")) flags |= EMPTY_FILES;
+            else if (!strcmp(a, "-directories")) flags |= EMPTY_DIRS;
+            else if (!strcmp(a, "-recursive")) flags |= EMPTY_RECUR;
+            else if (!strcmp(a, "-null")) flags |= EMPTY_NULL;
+            else if (!strcmp(a, "-force")) flags |= EMPTY_FORCE;
+            else if (!strcmp(a, "-confirm")) flags |= EMPTY_CONFIRM;
+            else { vm_printf(vm, "empty: unknown flag %s\n", (uint32_t)a, 0, 0); return; }
+        } else if (!path[0]) path = a;
+        else { vm_printf(vm, "empty: extra argument %s\n", (uint32_t)a, 0, 0); return; }
+    }
+    cmd_empty(vm, path, flags);
 }
 
 static void cmd_defrag(Vm *vm, BOOL dry) {
@@ -815,6 +931,9 @@ void vm_exec_shell(Vm *vm, const char *line) {
     if (!strncmp2(cmd, "help", 8)) {
         vm_write(vm, "FS: ls [-a] [path] cd dir read f write f text link a b copy a b\n"
                      "    move a dir | delete f | trash f | restore f | destroy f\n"
+                     "    empty [-files|-directories|-recursive|-null|-force|-confirm] dir\n"
+                     "    empty asks y/N per item; -confirm skips, -null zeros freed blocks\n"
+                     "    -force allows the root; emptytrash = empty .trash\n"
                      "    defrag [-n] | debug stat|bitmap|check | format\n"
                      "Paths: '.' = root + separator (.apps.Tetris = root/apps/Tetris)\n"
                      "    names 0-255 chars | hidden system dirs: ls -a\n"
@@ -849,11 +968,11 @@ void vm_exec_shell(Vm *vm, const char *line) {
     else if (!strncmp2(cmd, "destroy", 8))     { if (fs_ok) cmd_delete(vm, argv[1], true); }
     else if (!strncmp2(cmd, "trash", 8))       { if (fs_ok) { if (move_link(argv[1], trash_lba())) vm_printf(vm, "trashed\n", 0, 0, 0); } }
     else if (!strncmp2(cmd, "restore", 8))      { if (fs_ok) { uint32_t t = cwd_lba; cwd_lba = trash_lba(); BOOL ok = move_link(argv[1], sb.root_lba); cwd_lba = t; if (ok) vm_printf(vm, "restored\n", 0, 0, 0); } }
-    else if (!strncmp2(cmd, "emptytrash", 8))  { if (fs_ok) cmd_empty(vm, ".trash"); }
-    else if (!strncmp2(cmd, "empty", 8))       { if (fs_ok) cmd_empty(vm, argv[1]); }
+    else if (!strncmp2(cmd, "emptytrash", 8))  { if (fs_ok) cmd_empty(vm, ".trash", EMPTY_FILES); }
+    else if (!strncmp2(cmd, "empty", 8))       { if (fs_ok) cmd_empty_args(vm, argv, argc); }
     else if (!strncmp2(cmd, "defrag", 8))      { if (fs_ok) cmd_defrag(vm, argc > 1 && argv[1][0] == '-'); }
     else if (!strncmp2(cmd, "debug", 8))       { cmd_debug(vm, argc > 1 ? argv[1] : ""); }
     else if (!strncmp2(cmd, "format", 8))      { sb.magic = 0; fs_mount(); vm_printf(vm, "formatted (autoformat)\n", 0, 0, 0); }
-    else if (user_cmd(vm, line))               { /* handled by user.m: s
-
-... [Content truncated]
+    else if (user_cmd(vm, line))               { /* handled by user.m: start/stop/handover/users/install/apps */ }
+    else vm_printf(vm, "unknown command: %s\n", (uint32_t)cmd, 0, 0);
+}
