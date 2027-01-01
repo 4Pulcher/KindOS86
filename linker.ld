@@ -19,7 +19,7 @@ SECTIONS
 
     .rodata : ALIGN(4K) {
         *(.rodata*)
-        *(.objc_selrefs* .objc_ivar* .objc_data* .objc_const* .objc meth*)
+        *(.objc*)    /* selrefs, ivars, data, const, methname, ... (all metadata) */
     }
 
     .data : ALIGN(4K) {

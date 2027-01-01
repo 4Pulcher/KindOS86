@@ -44,6 +44,22 @@ void fb_putpixel(int x, int y, uint32_t color) {
     }
 }
 
+static uint32_t fb_getpixel(int x, int y) {
+    if (x < 0 || y < 0 || x >= fb_w || y >= fb_h) return 0;
+    if (fb_bpp == 16)
+        return *(volatile uint16_t *)((uint8_t *)fb_base + y * fb_pitch + x * 2);
+    return *(volatile uint32_t *)((uint8_t *)fb_base + y * fb_pitch + x * 4);
+}
+
+static void fb_putraw(int x, int y, uint32_t color) {
+    /* restore a previously saved pixel value byte-exactly */
+    if (x < 0 || y < 0 || x >= fb_w || y >= fb_h) return;
+    if (fb_bpp == 16)
+        *(volatile uint16_t *)((uint8_t *)fb_base + y * fb_pitch + x * 2) = (uint16_t)color;
+    else
+        *(volatile uint32_t *)((uint8_t *)fb_base + y * fb_pitch + x * 4) = color;
+}
+
 void fb_fillrect(const rect_t *r, uint32_t color) {
     for (int y = r->y; y < r->y + r->h; y++)
         for (int x = r->x; x < r->x + r->w; x++)
@@ -72,8 +88,7 @@ static void ptr_restore(void) {
         for (int dx = 0; dx < PTR_W; dx++) {
             int x = ptr_x + dx, y = ptr_y + dy;
             if (x >= 0 && y >= 0 && x < fb_w && y < fb_h)
-                *(volatile uint32_t *)((uint8_t *)fb_base + y * fb_pitch + x * 4) =
-                    ptr_saved[dy * PTR_W + dx];
+                fb_putraw(x, y, ptr_saved[dy * PTR_W + dx]);
         }
 }
 
@@ -82,8 +97,7 @@ static void ptr_draw_save(void) {
         for (int dx = 0; dx < PTR_W; dx++) {
             int x = ptr_x + dx, y = ptr_y + dy;
             if (x < 0 || y < 0 || x >= fb_w || y >= fb_h) continue;
-            ptr_saved[dy * PTR_W + dx] =
-                *(volatile uint32_t *)((uint8_t *)fb_base + y * fb_pitch + x * 4);
+            ptr_saved[dy * PTR_W + dx] = fb_getpixel(x, y);
             uint8_t s = ptr_sprite[dy][dx];
             if (s == 2) fb_putpixel(x, y, RGB(0xFF,0xFF,0xFF));
             else if (s == 1) fb_putpixel(x, y, RGB(0,0,0));
