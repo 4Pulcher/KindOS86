@@ -4,6 +4,8 @@
  * Paths: '.' = root anchor + separator (".apps.Tetris"); hidden system
  * entries are typed plainly (".trash" -> root/trash), shown by ls -a.
  * Command strings are 32-bit-length strings (buffer: FS_CMD_MAX).
+ * Public API: fs_file_read, fs_file_write (multi-component paths),
+ * fs_mkdir (user homes ".name" with libraries/apps/binaries).
  * Shell command dispatch lives here too (user commands in user.m).
  */
 #import <objc.h>
@@ -352,6 +354,36 @@ static int path_resolve(const char *path, fs_ref_t *out) {
     return cur.type == DIRENT_DIR ? 2 : 1;
 }
 
+/* split a path into parent dir + last component ('.' grammar).
+ * buf holds a copy of path; *name points into buf; returns false on
+ * bad paths. ".ali.foo" -> dir=root/ali, name="foo". */
+static BOOL path_split(const char *path, char *buf, const char **name, uint32_t *dir_lba) {
+    int n = 0;
+    while (path[n] && n < FS_NAME_MAX) { buf[n] = path[n]; n++; }
+    if (path[n]) return false;                 /* path too long */
+    buf[n] = 0;
+    if (!n) return false;
+    uint32_t dir = cwd_lba;
+    int start = 0;
+    if (buf[0] == '.') { dir = sb.root_lba; start = 1; }   /* root anchor */
+    int lastdot = -1;
+    for (int i = start; i < n; i++)
+        if (buf[i] == '.') lastdot = i;
+    if (lastdot < 0) {
+        if (!buf[start]) return false;
+        *name = buf + start;
+        *dir_lba = dir;
+        return true;
+    }
+    buf[lastdot] = 0;                          /* prefix stays in buf */
+    *name = buf + lastdot + 1;
+    if (!(*name)[0]) return false;
+    fs_ref_t r;
+    if (path_resolve(buf, &r) != 2) return false;   /* parent must be a dir */
+    *dir_lba = r.lba;
+    return true;
+}
+
 /* ================= public file API (user.m, future apps) ================= */
 
 int fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz) {
@@ -365,12 +397,10 @@ int fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz) {
 
 BOOL fs_file_write(const char *path, const char *data, uint32_t len) {
     if (!fs_ok) return false;
-    const char *name = path;
-    uint32_t dir = cwd_lba;
-    if (path[0] == '.') { name = path + 1; dir = sb.root_lba; }   /* root anchor */
-    for (const char *p = name; *p; p++)
-        if (*p == '.') return false;   /* TODO: subdir writes */
-    if (!name[0]) return false;
+    char pbuf[FS_NAME_MAX + 1];
+    const char *name;
+    uint32_t dir;
+    if (!path_split(path, pbuf, &name, &dir)) return false;
     file_header_t h;
     memset(&h, 0, sizeof(h));
     h.magic = FS_MAGIC_FILE; h.version = FS_VERSION;
@@ -398,6 +428,33 @@ BOOL fs_file_write(const char *path, const char *data, uint32_t len) {
     dir_insert(dir, name, DIRENT_FILE, lba, 0);
     bitmap_save();
     return true;
+}
+
+/* create a directory at a '.'-path; parent(s) must exist.
+ * hidden != 0 -> flags DIRENT_HIDDEN (typed ".name").
+ * returns true if it exists as a directory afterwards. */
+static BOOL mk_one(uint32_t parent, const char *name, int hidden) {
+    if (!name[0]) return false;
+    if (dir_find(parent, name, 0, 0, 0)) return true;   /* already there */
+    uint32_t nlba;
+    if (block_alloc(&nlba) < 0) return false;
+    dir_new_block(nlba);
+    if (!dir_insert(parent, name, DIRENT_DIR, nlba,
+                    hidden ? DIRENT_HIDDEN : 0)) {
+        block_free(nlba);
+        return false;
+    }
+    bitmap_save();
+    return true;
+}
+
+BOOL fs_mkdir(const char *path, int hidden) {
+    if (!fs_ok) return false;
+    char pbuf[FS_NAME_MAX + 1];
+    const char *name;
+    uint32_t dir;
+    if (!path_split(path, pbuf, &name, &dir)) return false;
+    return mk_one(dir, name, hidden);
 }
 
 /* ================= format / mount ================= */
@@ -490,8 +547,12 @@ static void cmd_link(Vm *vm, const char *src, const char *dst) {
     header_read(r.lba, &h);
     h.link_count++;
     header_write(r.lba, &h, 0);   /* NOTE: rewrites header, keeps inline data */
-    dir_insert(cwd_lba, dst, DIRENT_FILE, r.lba, 0);
-    vm_printf(vm, "linked; %s now has %d links\n", (uint32_t)dst, h.link_count, 0);
+    char pbuf[FS_NAME_MAX + 1];
+    const char *name;
+    uint32_t dir;
+    if (!path_split(dst, pbuf, &name, &dir)) { vm_printf(vm, "link: bad path\n", 0, 0, 0); return; }
+    dir_insert(dir, name, DIRENT_FILE, r.lba, 0);
+    vm_printf(vm, "linked; %s now has %d links\n", (uint32_t)name, h.link_count, 0);
 }
 
 static void cmd_copy(Vm *vm, const char *src, const char *dst) {
@@ -519,7 +580,11 @@ static void cmd_delete(Vm *vm, const char *name, BOOL force_data) {
     if (path_resolve(name, &r) != 1) { vm_printf(vm, "delete: no such file\n", 0, 0, 0); return; }
     file_header_t h;
     if (!header_read(r.lba, &h)) { vm_printf(vm, "delete: dangling\n", 0, 0, 0); return; }
-    dir_remove(cwd_lba, r.name);
+    char pbuf[FS_NAME_MAX + 1];
+    const char *fname;
+    uint32_t dir;
+    if (!path_split(name, pbuf, &fname, &dir)) fname = r.name, dir = cwd_lba;
+    dir_remove(dir, fname);
     if (force_data) {
         int orphans = (int)h.link_count - 1;
         free_file_data(r.lba);
@@ -536,8 +601,12 @@ static void cmd_delete(Vm *vm, const char *name, BOOL force_data) {
 static BOOL move_link(const char *name, uint32_t to_dir) {
     fs_ref_t r;
     if (path_resolve(name, &r) == 0) return false;
-    dir_remove(cwd_lba, r.name);
-    dir_insert(to_dir, r.name, r.type, r.lba, r.flags);   /* keep hidden flag */
+    char pbuf[FS_NAME_MAX + 1];
+    const char *fname;
+    uint32_t dir;
+    if (!path_split(name, pbuf, &fname, &dir)) return false;
+    dir_remove(dir, fname);
+    dir_insert(to_dir, fname, r.type, r.lba, r.flags);   /* keep hidden flag */
     return true;
 }
 
@@ -642,6 +711,7 @@ void vm_exec_shell(Vm *vm, const char *line) {
                      "Paths: '.' = root + separator (.apps.Tetris = root/apps/Tetris)\n"
                      "    names 0-255 chars | hidden system dirs: ls -a\n"
                      "    '..' parent TODO | '/' sum-up (myDocuments.PDF/TXT.*) TODO\n"
+                     "Each user has a home: .name with .name.libraries/apps/binaries\n"
                      "Sessions are per-VM: start name pass | stop (login/logout\n"
                      "    work as aliases; re-start hands over to the new user)\n"
                      "    handover to vm# name pass   (receiver's password)\n"

@@ -2,6 +2,8 @@
  * Sessions are PER-VM: each terminal VM starts/stops its own user.
  * Commands: start (login), stop (logout), whoami, users, useradd, passwd,
  *           install, apps, handover to/from.
+ * Each user gets a home directory ".name" (hidden, at root) containing
+ * libraries, apps and binaries: typed as .name.libraries etc.
  * User names up to 32 chars; tokens up to 255 (FS v4 command strings).
  * install is admin-gated by the ACTING VM's session.
  * TODO: the "run" hook for installed apps waits for the on-the-fly compiler.
@@ -45,6 +47,31 @@ static int str2int(const char *s) {
     int v = 0;
     while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
     return v;
+}
+
+/* build "a.b" into out (bounded); no strcat in the freestanding libc */
+static void join2(char *out, const char *a, const char *b, int max) {
+    int i = 0;
+    for (; a[i] && i < max - 1; i++) out[i] = a[i];
+    out[i++] = '.';
+    for (int j = 0; b[j] && i < max; j++) out[i++] = b[j];
+    out[i] = 0;
+}
+
+/* every user gets a home ".name" (hidden dir at root) with
+ * libraries/apps/binaries inside: typed as .name.libraries etc. */
+static void ensure_user_dir(const char *name) {
+    if (!name[0]) return;
+    char home[64];
+    home[0] = '.';
+    int i = 1;
+    for (int j = 0; name[j] && i < 40; j++) home[i++] = name[j];
+    home[i] = 0;
+    if (!fs_mkdir(home, 1)) return;          /* hidden home at root */
+    char sub[64];
+    join2(sub, home, "libraries", sizeof(sub));  fs_mkdir(sub, 0);
+    join2(sub, home, "apps", sizeof(sub));       fs_mkdir(sub, 0);
+    join2(sub, home, "binaries", sizeof(sub));  fs_mkdir(sub, 0);
 }
 
 /* minimal sprintf: %x (a1) %c (a2) only; returns length written */
@@ -153,7 +180,8 @@ int user_cmd(Vm *vm, const char *line) {
 
     /* start = login for THIS VM (login is an alias).
      * Starting while already started hands the VM over to the new user:
-     * same memory, same shell state, only the identity changes. */
+     * same memory, same shell state, only the identity changes.
+     * Every login makes sure the user's home ".name" exists. */
     if (strcmp(cmd, "start") == 0 || strcmp(cmd, "login") == 0) {
         if (argc < 3) { vm_printf(vm, "usage: start name password\n", 0, 0, 0); return 1; }
         user_t *u = find_user(argv[1]);
@@ -163,6 +191,12 @@ int user_cmd(Vm *vm, const char *line) {
         }
         int was = vm_user_logged(vm);
         vm_set_user(vm, u->name, u->admin, 1);
+        ensure_user_dir(u->name);
+        char home[64];
+        home[0] = '.';
+        int hi = 1;
+        for (int j = 0; u->name[j] && hi < 40; j++) home[hi++] = u->name[j];
+        home[hi] = 0;
         if (was)
             vm_printf(vm, "handed over to %s%s (same memory)\n",
                       (uint32_t)vm_user_name(vm),
@@ -171,6 +205,7 @@ int user_cmd(Vm *vm, const char *line) {
             vm_printf(vm, "started as %s%s\n",
                       (uint32_t)vm_user_name(vm),
                       (uint32_t)(vm_user_admin(vm) ? " (admin)" : ""), 0);
+        vm_printf(vm, "home: %s (.libraries .apps .binaries)\n", (uint32_t)home, 0, 0);
         return 1;
     }
     /* stop = logout for THIS VM only; other VMs keep their sessions */
@@ -196,6 +231,7 @@ int user_cmd(Vm *vm, const char *line) {
             return 1;
         }
         vm_set_user(target, u->name, u->admin, 1);
+        ensure_user_dir(u->name);
         vm_printf(target, "session handed over to %s%s (same memory)\n",
                   (uint32_t)u->name, (uint32_t)(u->admin ? " (admin)" : ""), 0);
         vm_printf(vm, "vm%s now runs as %s\n",
@@ -256,7 +292,8 @@ int user_cmd(Vm *vm, const char *line) {
         u->hash = fnv1a(argv[2]);
         u->admin = 0;
         users_save();
-        vm_printf(vm, "user %s added\n", (uint32_t)u->name, 0, 0);
+        ensure_user_dir(u->name);       /* new user: home .name ready */
+        vm_printf(vm, "user %s added (home: .%s)\n", (uint32_t)u->name, (uint32_t)u->name, 0);
         return 1;
     }
     if (strcmp(cmd, "passwd") == 0) {

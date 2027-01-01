@@ -20,6 +20,8 @@
  * components: ".apps.Tetris" = root/apps/Tetris. Hidden (system) entries
  * carry flags bit0; typed by plain name (".trash" = root/trash),
  * invisible to ls unless "ls -a". '/' sum-up operator: TODO.
+ * Each user gets a home ".name" (hidden dir at root) containing
+ * libraries/apps/binaries.
  *
  * File block (4KB): 1KB header + 3KB inline data (first/only extent).
  *   Larger files chain through the extent list in the header.
@@ -81,4 +83,6 @@ void fs_mount(void);           /* init + autoformat if blank disk */
 /* public FS file API (implemented in fs.m; used by user.m and later apps) */
 int  fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz);   /* bytes or -1 */
 BOOL fs_file_write(const char *path, const char *data, uint32_t len); /* create/overwrite */
+BOOL fs_mkdir(const char *path, int hidden);  /* create dir ('.'-path; true if exists */
+                                             /* as a dir afterwards) */
 #endif
