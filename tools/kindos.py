@@ -188,7 +188,7 @@ class FS:
         chain = struct.unpack_from("<I", raw, INFO_OFF + 4)[0]
         ents = []
         off = 0
-        for _ in range(count):
+        for _ in range(min(count, DIR_MAX_ENTS)):
             if off + 8 > DIR_DATA_SZ:
                 break
             nlen = raw[off]
@@ -373,6 +373,9 @@ class FS:
         self.bset(1, 1)
         for s in range(self.bitmap_sectors()):
             self.bset((self.bitmap_lba + s) // BLOCK_SECT, 1)
+        # keep the free count honest about the blocks marked above
+        self.free_blocks = self.block_count - \
+            sum(bin(b).count("1") for b in self.bitmap)
         root = self.alloc_block()
         trash = self.alloc_block()
         arch = self.alloc_block()
