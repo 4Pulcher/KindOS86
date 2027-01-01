@@ -1,5 +1,7 @@
 /* Terminal VMs, split layout, compositor, shell — Objective-C layer.
  * Same C API as vm.h; internals are ObjC classes.
+ * Each VM carries its own login session (user/logged/admin ivars),
+ * so one VM can be started as admin while another stays anonymous.
  */
 #import <objc.h>
 #import <types.h>
@@ -24,6 +26,8 @@
     rect_t canvas;
     char  input[120];
     int   input_len;
+    char  user[9];       /* per-VM session: "" when not started */
+    BOOL  logged, admin;
 }
 - (id)initWithId:(int)n;
 - (void)putchar:(char)c;
@@ -54,6 +58,8 @@ static BOOL cursor_on = true;
         alive = YES;
         cur_x = cur_y = input_len = 0;
         memset(cells, 0, sizeof(cells));
+        user[0] = 0;
+        logged = NO; admin = NO;
     }
     return self;
 }
@@ -124,7 +130,11 @@ static BOOL cursor_on = true;
     [self putchar:'\n'];
     vm_exec_shell(self, input);   /* shell dispatch (fs.m) */
     input_len = 0;
-    [self printf:"vm%d> " arg1:(uint32_t)id arg2:0 arg3:0];
+    /* prompt shows this VM's session user, if started */
+    if (logged)
+        [self printf:"vm%d %s> " arg1:(uint32_t)id arg2:(uint32_t)user arg3:0];
+    else
+        [self printf:"vm%d> " arg1:(uint32_t)id arg2:0 arg3:0];
 }
 @end
 
@@ -174,6 +184,18 @@ Vm *vm_focused(void) { return (Vm *)focus; }
 void focus_click(Vm *vm) {
     TTerminal *t = (TTerminal *)vm;
     if (t && t->alive) focus = t;
+}
+
+/* per-VM session state (used by user.m: start/stop/passwd/admin gates) */
+const char *vm_user_name(Vm *vm) { return ((TTerminal *)vm)->user; }
+int  vm_user_logged(Vm *vm)      { return ((TTerminal *)vm)->logged; }
+int  vm_user_admin(Vm *vm)       { return ((TTerminal *)vm)->logged && ((TTerminal *)vm)->admin; }
+void vm_set_user(Vm *vm, const char *name, int adm, int logged_in) {
+    TTerminal *t = (TTerminal *)vm;
+    memset(t->user, 0, sizeof(t->user));
+    for (int i = 0; i < 8 && name && name[i]; i++) t->user[i] = name[i];
+    t->admin  = adm ? YES : NO;
+    t->logged = logged_in ? YES : NO;
 }
 
 void vm_close(Vm *vm, BOOL kill) {
@@ -305,5 +327,6 @@ void vm_system_init(void) {
                      "Super+End close | Super+Delete kill\n", 0, 0, 0);
     vm_printf(first, "Type 'help'. Commands: ls cd read write link copy move delete "
                      "trash restore emptytrash destroy defrag debug\n", 0, 0, 0);
+    vm_printf(first, "Sessions are per-VM: start name pass | stop\n", 0, 0, 0);
     vm_printf(first, "vm%d> ", ((TTerminal *)first)->id, 0, 0);
 }

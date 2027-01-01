@@ -566,8 +566,10 @@ void vm_exec_shell(Vm *vm, const char *line) {
         vm_write(vm, "FS: ls [path] cd dir read f write f text.. link a b copy a b\n"
                      "    move a dir | delete f | trash f | restore f | destroy f\n"
                      "    defrag [-n] | debug stat|bitmap|check | format\n"
-                     "Users: login name pass | logout | whoami | useradd n p |\n"
-                     "       passwd p | users | install f (admin) | apps\n"
+                     "Sessions are per-VM: start name pass | stop (login/logout\n"
+                     "    work as aliases; re-start hands over to the new user)\n"
+                     "Users: whoami | useradd n p | passwd p | users |\n"
+                     "       install f (admin) | apps\n"
                      "Default login: root / admin (change with passwd!)\n"
                      "TODO: on-the-fly compiler hooks here (vm_exec -> import/compile/run)\n");
     } else if (!strncmp2(cmd, "ls", 8))       { if (fs_ok) cmd_ls(vm, argc > 1 ? argv[1] : ""); else vm_printf(vm, "no disk\n", 0, 0, 0); }
@@ -575,7 +577,7 @@ void vm_exec_shell(Vm *vm, const char *line) {
     else if (!strncmp2(cmd, "read", 8))        { if (fs_ok) cmd_read(vm, argv[1]); }
     else if (!strncmp2(cmd, "write", 8))       { if (fs_ok) cmd_write(vm, argv[1], argc > 2 ? argv[2] : ""); }
     else if (!strncmp2(cmd, "link", 8))        { if (fs_ok) cmd_link(vm, argv[1], argv[2]); }
-    else if (!strncmp2(cmd, "copy", 8))        { if (fs_ok) cmd_copy(vm, argv[1], argv[2]); }
+    else if (!strncmp2(cmd, "copy", 8))         { if (fs_ok) cmd_copy(vm, argv[1], argv[2]); }
     else if (!strncmp2(cmd, "move", 8))         { if (fs_ok) { fs_ref_t r; if (path_resolve(argv[2], &r) == 2 && move_link(argv[1], r.lba)) vm_printf(vm, "moved\n", 0, 0, 0); } }
     else if (!strncmp2(cmd, "delete", 8))      { if (fs_ok) cmd_delete(vm, argv[1], false); }
     else if (!strncmp2(cmd, "destroy", 8))     { if (fs_ok) cmd_delete(vm, argv[1], true); }
@@ -585,6 +587,6 @@ void vm_exec_shell(Vm *vm, const char *line) {
     else if (!strncmp2(cmd, "defrag", 8))      { if (fs_ok) cmd_defrag(vm, argc > 1 && argv[1][0] == '-'); }
     else if (!strncmp2(cmd, "debug", 8))       { cmd_debug(vm, argc > 1 ? argv[1] : ""); }
     else if (!strncmp2(cmd, "format", 8))      { sb.magic = 0; fs_mount(); vm_printf(vm, "formatted (autoformat)\n", 0, 0, 0); }
-    else if (user_cmd(vm, line))               { /* handled by user.m: login/users/install/apps */ }
+    else if (user_cmd(vm, line))               { /* handled by user.m: start/stop/users/install/apps */ }
     else vm_printf(vm, "unknown command: %s\n", (uint32_t)cmd, 0, 0);
 }
