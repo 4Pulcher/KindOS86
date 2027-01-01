@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KindOS86 host-side installer (FS v4).
+"""KindOS86 host-side installer (FS v4 + MIME).
 
 Usage:
   python3 tools/kindos.py install  DEVICE [--yes]
@@ -19,6 +19,8 @@ image file (created as 16 MB if it does not exist).
 
 Names are variable-length (8-bit length, 0..255 bytes); directory
 blocks hold packed entries: [nlen][type][flags][pad][lba][name].
+Files carry an internal MIME type (magic bytes + text heuristic),
+written into the header (byte offset 992) and shown by KindOS ls/read.
 Prompts before touching data unless --yes.
 On-disk format: include/fs.h (FS_VERSION must match).
 """
@@ -39,10 +41,57 @@ DIR_DATA_SZ = BLOCK_SIZE - 16           # 4080 bytes of packed entries
 INFO_OFF = DIR_DATA_SZ                 # count u16, chain u32 at +4
 INLINE = 3072
 MAX_EXTENTS = 120
+MIME_OFF = 992                          # u32 mime code in the header
 DIRENT_FILE, DIRENT_DIR = 1, 2
 HIDDEN = 0x01
 
+# internal MIME codes (must match include/fs.h)
+MIME_UNKNOWN, MIME_TEXT, MIME_C, MIME_OBJC, MIME_ELF = 0, 1, 2, 3, 4
+MIME_PNG, MIME_JPEG, MIME_BMP, MIME_WAV, MIME_ZIP = 5, 6, 7, 8, 9
+MIME_TAR, MIME_BIN = 10, 11
+
+MIME_NAMES = {
+    MIME_UNKNOWN: "unknown", MIME_TEXT: "text/plain", MIME_C: "text/x-c",
+    MIME_OBJC: "text/x-objc", MIME_ELF: "application/x-elf",
+    MIME_PNG: "image/png", MIME_JPEG: "image/jpeg", MIME_BMP: "image/bmp",
+    MIME_WAV: "audio/wav", MIME_ZIP: "application/zip",
+    MIME_TAR: "application/x-tar", MIME_BIN: "application/octet-stream",
+}
+
 SYSTEM_DIRS = ["kernel", "libraries", "apps", "apps.libraries", "apps.binaries"]
+
+
+def mime_detect(data):
+    """magic bytes first, then a printable-text heuristic (mirrors fs.m)"""
+    if data[:4] == b"\x7fELF":
+        return MIME_ELF
+    if data[:4] == b"\x89PNG":
+        return MIME_PNG
+    if data[:3] == b"\xff\xd8\xff":
+        return MIME_JPEG
+    if data[:2] == b"BM":
+        return MIME_BMP
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return MIME_WAV
+    if data[:4] == b"PK\x03\x04":
+        return MIME_ZIP
+    if data[:5] == b"ustar":
+        return MIME_TAR
+    if data[:7] == b"#import":
+        return MIME_OBJC
+    if data[:8] == b"#include":
+        return MIME_C
+    head = data[:256]
+    if not head:
+        return MIME_UNKNOWN
+    if b"\0" in head:
+        return MIME_BIN
+    printable = sum(1 for c in head if c >= 32 or c in (9, 10, 13))
+    return MIME_TEXT if printable * 4 >= len(head) * 3 else MIME_BIN
+
+
+def mime_name(m):
+    return MIME_NAMES.get(m, "unknown")
 
 
 def fnv1a(s):
@@ -257,8 +306,10 @@ class FS:
         self.free_block(hdr_lba)
 
     def create_file(self, dir_lba, name, data):
-        """mirror of fs_file_write: header block + extents, inline first 3K"""
+        """mirror of fs_file_write: header block + extents, inline first 3K,
+        MIME code detected and stored at header offset 992"""
         length = len(data)
+        mime = mime_detect(data)
         extents = []
         if length > INLINE:
             need = (length - INLINE + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -285,6 +336,7 @@ class FS:
                          0, 0, 0, len(extents))
         for i, (lba, blocks) in enumerate(extents):
             struct.pack_into("<II", raw, 32 + i * 8, lba, blocks)
+        struct.pack_into("<I", raw, MIME_OFF, mime)
         raw[1024:1024 + INLINE] = data[:INLINE].ljust(INLINE, b"\0")
         self.d.write_sect(hdr_lba, raw)
         done = min(length, INLINE)
@@ -297,6 +349,7 @@ class FS:
                 done += BLOCK_SIZE
         self.dir_remove(dir_lba, name)          # overwrite semantics
         self.dir_insert(dir_lba, name, DIRENT_FILE, hdr_lba)
+        return mime
 
     # ---- mount / format ----
     def save_super(self):
@@ -384,8 +437,9 @@ def put_system(fs, repo, refresh=False):
             old = fs.dir_find(dir_lba, name)
             if old and old[1] == DIRENT_FILE:
                 fs.free_file(old[2])     # reclaim old blocks first
-        fs.create_file(dir_lba, name, data)
-        print("  %s.%s  <-  %s (%d bytes)" % (ddir, name, rel, len(data)))
+        mime = fs.create_file(dir_lba, name, data)
+        print("  %s.%s  <-  %s (%d bytes, %s)"
+              % (ddir, name, rel, len(data), mime_name(mime)))
 
 
 def default_users():
