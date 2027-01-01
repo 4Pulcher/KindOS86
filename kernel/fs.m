@@ -237,6 +237,41 @@ static int file_read_data(uint32_t lba, file_header_t *h, uint8_t *buf, uint32_t
     return (int)done;
 }
 
+/* ================= path resolution (used by public API below) ============ */
+
+typedef struct { const char *name; uint32_t lba; uint8_t type; } fs_ref_t;
+
+/* resolve a path (single-component steps, '/'-separated) to a dir or entry.
+ * returns: 0 = not found, 1 = found entry, 2 = found dir */
+static int path_resolve(const char *path, fs_ref_t *out) {
+    uint32_t dir = (path[0] == '/') ? sb.root_lba : cwd_lba;
+    char comp[16];
+    int ci = 0;
+    fs_ref_t cur = { "", dir, DIRENT_DIR };
+    if (path[0] == 0) { *out = cur; return 2; }
+    for (const char *p = path; ; p++) {
+        if (*p == '/' || *p == 0) {
+            comp[ci] = 0;
+            if (ci > 0) {
+                if (strncmp2(comp, ".", 8) == 0) { /* stay */ }
+                else if (strncmp2(comp, "..", 8) == 0) {
+                    /* TODO: parent tracking via '..' entries; stay for now */
+                } else {
+                    dir_entry_t e;
+                    if (!dir_find(dir, comp, 0, 0, &e)) return 0;
+                    cur.name = comp; cur.lba = e.lba; cur.type = e.type;
+                    if (e.type == DIRENT_DIR) dir = e.lba;
+                    else if (*p != 0) return 0;   /* file used as dir */
+                }
+                ci = 0;
+            }
+            if (*p == 0) break;
+        } else if (ci < 8) comp[ci++] = *p;
+    }
+    *out = cur;
+    return cur.type == DIRENT_DIR ? 2 : 1;
+}
+
 /* ================= public file API (user.m, future apps) ================= */
 
 int fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz) {
@@ -323,39 +358,6 @@ void fs_mount(void) {
 }
 
 /* ================= commands (policy layer) ================= */
-
-typedef struct { const char *name; uint32_t lba; uint8_t type; } fs_ref_t;
-
-/* resolve a path (single-component steps, '/'-separated) to a dir or entry.
- * returns: 0 = not found, 1 = found entry, 2 = found dir */
-static int path_resolve(const char *path, fs_ref_t *out) {
-    uint32_t dir = (path[0] == '/') ? sb.root_lba : cwd_lba;
-    char comp[16];
-    int ci = 0;
-    fs_ref_t cur = { "", dir, DIRENT_DIR };
-    if (path[0] == 0) { *out = cur; return 2; }
-    for (const char *p = path; ; p++) {
-        if (*p == '/' || *p == 0) {
-            comp[ci] = 0;
-            if (ci > 0) {
-                if (strncmp2(comp, ".", 8) == 0) { /* stay */ }
-                else if (strncmp2(comp, "..", 8) == 0) {
-                    /* TODO: parent tracking via '..' entries; stay for now */
-                } else {
-                    dir_entry_t e;
-                    if (!dir_find(dir, comp, 0, 0, &e)) return 0;
-                    cur.name = comp; cur.lba = e.lba; cur.type = e.type;
-                    if (e.type == DIRENT_DIR) dir = e.lba;
-                    else if (*p != 0) return 0;   /* file used as dir */
-                }
-                ci = 0;
-            }
-            if (*p == 0) break;
-        } else if (ci < 8) comp[ci++] = *p;
-    }
-    *out = cur;
-    return cur.type == DIRENT_DIR ? 2 : 1;
-}
 
 static void cmd_ls(Vm *vm, const char *path) {
     fs_ref_t r;
