@@ -568,6 +568,8 @@ void vm_exec_shell(Vm *vm, const char *line) {
                      "    defrag [-n] | debug stat|bitmap|check | format\n"
                      "Sessions are per-VM: start name pass | stop (login/logout\n"
                      "    work as aliases; re-start hands over to the new user)\n"
+                     "    handover to vm# name pass   (receiver's password)\n"
+                     "    handover from vm# pass      (owner's password, session moves)\n"
                      "Users: whoami | useradd n p | passwd p | users |\n"
                      "       install f (admin) | apps\n"
                      "Default login: root / admin (change with passwd!)\n"
@@ -587,6 +589,6 @@ void vm_exec_shell(Vm *vm, const char *line) {
     else if (!strncmp2(cmd, "defrag", 8))      { if (fs_ok) cmd_defrag(vm, argc > 1 && argv[1][0] == '-'); }
     else if (!strncmp2(cmd, "debug", 8))       { cmd_debug(vm, argc > 1 ? argv[1] : ""); }
     else if (!strncmp2(cmd, "format", 8))      { sb.magic = 0; fs_mount(); vm_printf(vm, "formatted (autoformat)\n", 0, 0, 0); }
-    else if (user_cmd(vm, line))               { /* handled by user.m: start/stop/users/install/apps */ }
+    else if (user_cmd(vm, line))               { /* handled by user.m: start/stop/handover/users/install/apps */ }
     else vm_printf(vm, "unknown command: %s\n", (uint32_t)cmd, 0, 0);
 }
