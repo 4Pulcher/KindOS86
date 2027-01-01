@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KindOS86 host-side installer (FS v3).
+"""KindOS86 host-side installer (FS v4).
 
 Usage:
   python3 tools/kindos.py install  DEVICE [--yes]
@@ -17,6 +17,8 @@ image file (created as 16 MB if it does not exist).
   update  : keeps all user data, refreshes only system files
             (.kernel.*, .libraries.*). Asks before touching anything.
 
+Names are variable-length (8-bit length, 0..255 bytes); directory
+blocks hold packed entries: [nlen][type][flags][pad][lba][name].
 Prompts before touching data unless --yes.
 On-disk format: include/fs.h (FS_VERSION must match).
 """
@@ -30,11 +32,11 @@ BLOCK_SIZE = BLOCK_SECT * SECT          # 4096
 SUPER_LBA = 1
 MAGIC_SUPER = 0x4B4F5342                # "KOSB"
 MAGIC_FILE = 0x4B4F5346                # "KOSF"
-FS_VERSION = 3
-NAME_LEN = 16
-DIR_ENTRIES = 170
-ENTRY_SZ = 24
-INFO_OFF = DIR_ENTRIES * ENTRY_SZ      # 4080: count, chain
+FS_VERSION = 4
+NAME_MAX = 255                          # filename length: 8-bit field
+DIR_MAX_ENTS = 128
+DIR_DATA_SZ = BLOCK_SIZE - 16           # 4080 bytes of packed entries
+INFO_OFF = DIR_DATA_SZ                 # count u16, chain u32 at +4
 INLINE = 3072
 MAX_EXTENTS = 120
 DIRENT_FILE, DIRENT_DIR = 1, 2
@@ -82,7 +84,7 @@ class Disk:
 
 
 class FS:
-    """Mirror of kernel/fs.m against the v3 on-disk format."""
+    """Mirror of kernel/fs.m against the v4 on-disk format."""
 
     def __init__(self, disk):
         self.d = disk
@@ -129,47 +131,62 @@ class FS:
             self.bset(blk, 0)
             self.free_blocks += 1
 
-    # ---- directories ----
+    # ---- directories (packed v4 entries) ----
+    # entry: [u8 nlen][u8 type][u8 flags][u8 pad][u32 lba][name bytes]
     def dir_read(self, lba):
         raw = self.d.read_sect(lba, BLOCK_SECT)
         count = struct.unpack_from("<H", raw, INFO_OFF)[0]
         chain = struct.unpack_from("<I", raw, INFO_OFF + 4)[0]
         ents = []
-        for i in range(count):
-            off = i * ENTRY_SZ
-            name = raw[off:off + NAME_LEN].rstrip(b"\0").decode("ascii")
-            lba = struct.unpack_from("<I", raw, off + NAME_LEN)[0]
-            typ = raw[off + NAME_LEN + 4]
-            flags = raw[off + NAME_LEN + 5]
-            ents.append([name, typ, lba, flags])
+        off = 0
+        for _ in range(count):
+            if off + 8 > DIR_DATA_SZ:
+                break
+            nlen = raw[off]
+            typ = raw[off + 1]
+            flags = raw[off + 2]
+            elba = struct.unpack_from("<I", raw, off + 4)[0]
+            name = raw[off + 8:off + 8 + nlen].decode("ascii")
+            ents.append([name, typ, elba, flags])
+            off += 8 + nlen
         return ents, chain
 
     def dir_write(self, lba, ents, chain=0):
         raw = bytearray(BLOCK_SIZE)
-        for i, e in enumerate(ents[:DIR_ENTRIES]):
-            off = i * ENTRY_SZ
-            raw[off:off + NAME_LEN] = e[0].encode("ascii")[:NAME_LEN].ljust(NAME_LEN, b"\0")
-            struct.pack_into("<I", raw, off + NAME_LEN, e[2])
-            raw[off + NAME_LEN + 4] = e[1]
-            raw[off + NAME_LEN + 5] = e[3]
-        struct.pack_into("<H", raw, INFO_OFF, len(ents))
+        off = 0
+        for e in ents[:DIR_MAX_ENTS]:
+            nb = e[0].encode("ascii")[:NAME_MAX]
+            if off + 8 + len(nb) > DIR_DATA_SZ:
+                raise RuntimeError("directory block overflow")
+            raw[off] = len(nb)
+            raw[off + 1] = e[1]
+            raw[off + 2] = e[3]
+            struct.pack_into("<I", raw, off + 4, e[2])
+            raw[off + 8:off + 8 + len(nb)] = nb
+            off += 8 + len(nb)
+        struct.pack_into("<H", raw, INFO_OFF, min(len(ents), DIR_MAX_ENTS))
         struct.pack_into("<I", raw, INFO_OFF + 4, chain)
         self.d.write_sect(lba, raw)
 
     def dir_insert(self, dir_lba, name, typ, target, flags=0):
+        if not 0 < len(name) <= NAME_MAX:
+            raise RuntimeError("bad name length: %d" % len(name))
         lba = dir_lba
         while True:
             ents, chain = self.dir_read(lba)
-            if len(ents) < DIR_ENTRIES:
+            if len(ents) < DIR_MAX_ENTS:
                 i = 0
                 while i < len(ents) and ents[i][0] < name:
                     i += 1
                 ents.insert(i, [name, typ, target, flags])
-                self.dir_write(lba, ents, chain)
-                return
+                try:
+                    self.dir_write(lba, ents, chain)
+                    return
+                except RuntimeError:
+                    ents.pop(i)        # block full: fall through to chain
             if chain == 0:
                 nb = self.alloc_block()
-                self.dir_write(lba, ents, nb)
+                self.dir_write(lba, self.dir_read(lba)[0], nb)
                 self.dir_write(nb, [])
                 lba = nb
             else:
@@ -309,9 +326,9 @@ class FS:
         self.dir_write(root, [])
         self.dir_write(trash, [])
         self.dir_write(arch, [])
-        # hidden system dirs at root, sorted: archive, trash
-        self.dir_write(root, [["archive", DIRENT_DIR, arch, HIDDEN],
-                              ["trash", DIRENT_DIR, trash, HIDDEN]])
+        # hidden system dirs at root (dir_insert keeps them sorted)
+        self.dir_insert(root, "archive", DIRENT_DIR, arch, HIDDEN)
+        self.dir_insert(root, "trash", DIRENT_DIR, trash, HIDDEN)
         self.root_lba = root
         self.save_super()
         self.save_bitmap()
@@ -345,7 +362,7 @@ def system_files(repo):
     if os.path.isdir(kdir):
         for fn in sorted(os.listdir(kdir)):
             if fn.endswith(".o"):
-                plan.append((".libraries", fn[:-2].upper(), os.path.join("kernel", fn)))
+                plan.append((".libraries", fn[:-2], os.path.join("kernel", fn)))
     return plan
 
 
