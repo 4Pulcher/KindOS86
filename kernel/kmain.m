@@ -10,6 +10,7 @@
 #import <vm.h>
 #import <ata.h>
 #import <fs.h>
+#import <user.h>
 
 void keyboard_init(void);
 void mouse_init(void);
@@ -38,6 +39,7 @@ void kmain(uint32_t magic, uint32_t mbi_addr) {
     objc_runtime_init();   /* ObjC classes live from here on */
     ata_init();
     fs_mount();
+    user_init();           /* loads /USERS, creates default admin if absent */
 
     vm_system_init();
     sti();

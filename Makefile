@@ -12,7 +12,7 @@ LDFLAGS  = -m elf_i386 -T linker.ld -nostdlib
 OBJS = boot.o kernel/stubs.o kernel/kmain.o kernel/gdt.o kernel/idt.o \
        kernel/timer.o kernel/kbd.o kernel/mouse.o kernel/fb.o \
        kernel/font.o kernel/string.o kernel/ata.o kernel/fs.o \
-       kernel/vm.o runtime/objc_msgSend.o runtime/objcrt.o
+       kernel/user.o kernel/vm.o runtime/objc_msgSend.o runtime/objcrt.o
 
 all: kernel.elf
 
