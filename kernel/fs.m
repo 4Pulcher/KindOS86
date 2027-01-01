@@ -1,6 +1,6 @@
 /* KOS filesystem: bitmap allocator, chained directory listings, extent
  * files with link counts, trash/archive policy, defrag, debug/check/fix.
- * Shell command dispatch lives here too.
+ * Shell command dispatch lives here too (user commands in user.m).
  */
 #import <objc.h>
 #import <types.h>
@@ -10,6 +10,7 @@
 #import <vm.h>
 #import <ata.h>
 #import <fs.h>
+#import <user.h>
 
 /* ================= disk block cache ================= */
 
@@ -236,6 +237,53 @@ static int file_read_data(uint32_t lba, file_header_t *h, uint8_t *buf, uint32_t
     return (int)done;
 }
 
+/* ================= public file API (user.m, future apps) ================= */
+
+int fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz) {
+    if (!fs_ok) return -1;
+    fs_ref_t r;
+    if (path_resolve(path, &r) != 1) return -1;
+    file_header_t h;
+    if (!header_read(r.lba, &h)) return -1;
+    return file_read_data(r.lba, &h, buf, bufsz);
+}
+
+BOOL fs_file_write(const char *path, const char *data, uint32_t len) {
+    if (!fs_ok) return false;
+    const char *name = path;
+    uint32_t dir = cwd_lba;
+    if (path[0] == '/') { name = path + 1; dir = sb.root_lba; }
+    for (const char *p = name; *p; p++)
+        if (*p == '/') return false;   /* TODO: subdir writes */
+    file_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic = FS_MAGIC_FILE; h.version = FS_VERSION;
+    h.link_count = 1; h.length = len;
+    if (!extents_alloc(&h, len)) return false;
+    uint32_t lba;
+    if (block_alloc(&lba) < 0) { extents_free(&h); return false; }
+    memset(filebuf, 0, sizeof(filebuf));
+    uint32_t inline_len = len < FS_INLINE_DATA ? len : FS_INLINE_DATA;
+    memcpy(filebuf, data, inline_len);
+    memcpy(blkbuf, &h, sizeof(h));
+    memcpy(blkbuf + 1024, filebuf, FS_INLINE_DATA);
+    write_block(lba, blkbuf);
+    uint32_t done = inline_len;
+    for (uint32_t e = 0; e < h.extent_count; e++)
+        for (uint32_t b = 0; b < h.extents[e].blocks; b++) {
+            memset(filebuf, 0, sizeof(filebuf));
+            uint32_t chunk = len - done;
+            if (chunk > FS_BLOCK_SIZE) chunk = FS_BLOCK_SIZE;
+            memcpy(filebuf, data + done, chunk);
+            write_block(h.extents[e].lba + b * FS_BLOCK_SECT, filebuf);
+            done += chunk;
+        }
+    dir_remove(dir, name);   /* overwrite semantics */
+    dir_insert(dir, name, DIRENT_FILE, lba);
+    bitmap_save();
+    return true;
+}
+
 /* ================= format / mount ================= */
 
 void fs_mount(void) {
@@ -251,7 +299,6 @@ void fs_mount(void) {
         bitmap_set(0, 1); bitmap_set(1, 1);
         for (uint32_t s = 0; s < bitmap_sectors(); s++) bitmap_set((sb.bitmap_lba + s) / FS_BLOCK_SECT, 1);
         sb.free_blocks = sb.block_count;
-        /* root + .trash + .archive */
         uint32_t root_l, trash_l, arch_l;
         block_alloc(&root_l); block_alloc(&trash_l); block_alloc(&arch_l);
         dir_init_block(&dbuf, 0); dir_write(root_l, &dbuf);
@@ -343,32 +390,10 @@ static void cmd_cd(Vm *vm, const char *path) {
 }
 
 static void cmd_write(Vm *vm, const char *name, const char *text) {
-    file_header_t h;
-    memset(&h, 0, sizeof(h));
-    h.magic = FS_MAGIC_FILE; h.version = FS_VERSION;
-    h.link_count = 1; h.length = strlen(text); h.created = h.modified = 0;
-    if (!extents_alloc(&h, h.length)) { vm_printf(vm, "write: disk full\n", 0, 0, 0); return; }
-    uint32_t lba;
-    if (block_alloc(&lba) < 0) { extents_free(&h); vm_printf(vm, "write: disk full\n", 0, 0, 0); return; }
-    memset(filebuf, 0, sizeof(filebuf));
-    uint32_t inline_len = h.length < FS_INLINE_DATA ? h.length : FS_INLINE_DATA;
-    memcpy(filebuf, text, inline_len);
-    memcpy(blkbuf, &h, sizeof(h));
-    memcpy(blkbuf + 1024, filebuf, FS_INLINE_DATA);
-    write_block(lba, blkbuf);
-    uint32_t done = inline_len;
-    for (uint32_t e = 0; e < h.extent_count; e++)
-        for (uint32_t b = 0; b < h.extents[e].blocks; b++) {
-            memset(filebuf, 0, sizeof(filebuf));
-            uint32_t chunk = h.length - done;
-            if (chunk > FS_BLOCK_SIZE) chunk = FS_BLOCK_SIZE;
-            memcpy(filebuf, text + done, chunk);
-            write_block(h.extents[e].lba + b * FS_BLOCK_SECT, filebuf);
-            done += chunk;
-        }
-    dir_insert(cwd_lba, name, DIRENT_FILE, lba);
-    bitmap_save();
-    vm_printf(vm, "wrote %d bytes to %s\n", h.length, (uint32_t)name, 0);
+    if (fs_file_write(name, text, strlen(text)))
+        vm_printf(vm, "wrote %d bytes to %s\n", strlen(text), (uint32_t)name, 0);
+    else
+        vm_printf(vm, "write failed\n", 0, 0, 0);
 }
 
 static void cmd_read(Vm *vm, const char *name) {
@@ -400,7 +425,8 @@ static void cmd_copy(Vm *vm, const char *src, const char *dst) {
     if (!header_read(r.lba, &h)) { vm_printf(vm, "copy: dangling\n", 0, 0, 0); return; }
     static uint8_t fbuf[64 * 1024];
     int n = file_read_data(r.lba, &h, fbuf, sizeof(fbuf));
-    cmd_write(vm, dst, (const char *)fbuf); (void)n;
+    fbuf[n > 0 ? n : 0] = 0;
+    cmd_write(vm, dst, (const char *)fbuf);
 }
 
 static void free_file_data(uint32_t lba) {
@@ -535,9 +561,12 @@ void vm_exec_shell(Vm *vm, const char *line) {
 
     const char *cmd = argv[0];
     if (!strncmp2(cmd, "help", 8)) {
-        vm_write(vm, "Commands: ls [path] cd dir read f write f text.. link a b copy a b\n"
-                     "  move a dir | delete f | trash f | restore f | emptytrash | destroy f\n"
-                     "  defrag [-n] | debug stat|bitmap|check | format\n"
+        vm_write(vm, "FS: ls [path] cd dir read f write f text.. link a b copy a b\n"
+                     "    move a dir | delete f | trash f | restore f | destroy f\n"
+                     "    defrag [-n] | debug stat|bitmap|check | format\n"
+                     "Users: login name pass | logout | whoami | useradd n p |\n"
+                     "       passwd p | users | install f (admin) | apps\n"
+                     "Default login: root / admin (change with passwd!)\n"
                      "TODO: on-the-fly compiler hooks here (vm_exec -> import/compile/run)\n");
     } else if (!strncmp2(cmd, "ls", 8))       { if (fs_ok) cmd_ls(vm, argc > 1 ? argv[1] : ""); else vm_printf(vm, "no disk\n", 0, 0, 0); }
     else if (!strncmp2(cmd, "cd", 8))          { if (fs_ok) cmd_cd(vm, argc > 1 ? argv[1] : "/"); }
@@ -554,5 +583,6 @@ void vm_exec_shell(Vm *vm, const char *line) {
     else if (!strncmp2(cmd, "defrag", 8))      { if (fs_ok) cmd_defrag(vm, argc > 1 && argv[1][0] == '-'); }
     else if (!strncmp2(cmd, "debug", 8))       { cmd_debug(vm, argc > 1 ? argv[1] : ""); }
     else if (!strncmp2(cmd, "format", 8))      { sb.magic = 0; fs_mount(); vm_printf(vm, "formatted (autoformat)\n", 0, 0, 0); }
+    else if (user_cmd(vm, line))               { /* handled by user.m: login/users/install/apps */ }
     else vm_printf(vm, "unknown command: %s\n", (uint32_t)cmd, 0, 0);
 }
