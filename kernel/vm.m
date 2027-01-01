@@ -26,7 +26,7 @@
     rect_t canvas;
     char  input[120];
     int   input_len;
-    char  user[9];       /* per-VM session: "" when not started */
+    char  user[17];      /* per-VM session: "" when not started (FS v3: 16) */
     BOOL  logged, admin;
 }
 - (id)initWithId:(int)n;
@@ -200,7 +200,7 @@ int  vm_user_admin(Vm *vm)       { return ((TTerminal *)vm)->logged && ((TTermin
 void vm_set_user(Vm *vm, const char *name, int adm, int logged_in) {
     TTerminal *t = (TTerminal *)vm;
     memset(t->user, 0, sizeof(t->user));
-    for (int i = 0; i < 8 && name && name[i]; i++) t->user[i] = name[i];
+    for (int i = 0; i < 16 && name && name[i]; i++) t->user[i] = name[i];
     t->admin  = adm ? YES : NO;
     t->logged = logged_in ? YES : NO;
 }
@@ -332,8 +332,8 @@ void vm_system_init(void) {
     vm_printf(first, "Classes loaded: %d\n", objc_class_count(), 0, 0);
     vm_printf(first, "Super+Tab flip | Super+Home new | Super+Insert split | "
                      "Super+End close | Super+Delete kill\n", 0, 0, 0);
-    vm_printf(first, "Type 'help'. Commands: ls cd read write link copy move delete "
-                     "trash restore emptytrash destroy defrag debug\n", 0, 0, 0);
+    vm_printf(first, "Type 'help'. Paths: '.' = root + separator "
+                     "(.apps.Tetris); ls -a shows hidden system dirs\n", 0, 0, 0);
     vm_printf(first, "Sessions are per-VM: start name pass | stop | "
                      "handover to/from vm\n", 0, 0, 0);
     vm_printf(first, "vm%d> ", ((TTerminal *)first)->id, 0, 0);

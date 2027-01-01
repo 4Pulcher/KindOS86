@@ -2,14 +2,7 @@
  * Sessions are PER-VM: each terminal VM starts/stops its own user.
  * Commands: start (login), stop (logout), whoami, users, useradd, passwd,
  *           install, apps, handover to/from.
- *   start name pass        - start THIS VM's session (login alias)
- *   stop                   - end THIS VM's session; others unaffected
- *   handover to N U P      - start user U's session in VM#N (its memory stays);
- *                            P = the RECEIVER user's password (proves the new
- *                            identity being installed there)
- *   handover from N P      - adopt the started session of VM#N into THIS VM;
- *                            P = the OWNER's password (proves the right to
- *                            take their session). VM#N is logged out.
+ * User names up to 16 chars (FS v3); stored in root file USERS (".USERS").
  * install is admin-gated by the ACTING VM's session.
  * TODO: the "run" hook for installed apps waits for the on-the-fly compiler.
  */
@@ -20,19 +13,19 @@
 #import <fs.h>
 #import <user.h>
 
-#define USERS_FILE  "/USERS"
+#define USERS_FILE  ".USERS"      /* root file USERS (leading '.' anchors root) */
 #define MAX_USERS   16
 #define MAX_APPS    8
 #define APP_BUF_SZ  (512 * 1024)
 
-typedef struct { char name[9]; uint32_t hash; int admin; } user_t;
+typedef struct { char name[17]; uint32_t hash; int admin; } user_t;
 static user_t users[MAX_USERS];
 static int    user_count = 0;
 
 /* RAM system area for installed binaries */
 static uint8_t app_buf[APP_BUF_SZ];
 static uint32_t app_used = 0;
-typedef struct { char name[9]; uint8_t *data; uint32_t len; } app_t;
+typedef struct { char name[17]; uint8_t *data; uint32_t len; } app_t;
 static app_t apps[MAX_APPS];
 static int   app_count = 0;
 
@@ -75,10 +68,10 @@ static uint8_t ubuf[4096];
 
 static void users_save(void) {
     uint32_t off = 0;
-    for (int i = 0; i < user_count && off < sizeof(ubuf) - 32; i++) {
+    for (int i = 0; i < user_count && off < sizeof(ubuf) - 48; i++) {
         const char *nm = users[i].name;
         uint32_t l = 0;
-        while (nm[l] && off + l < sizeof(ubuf) - 32) { ubuf[off + l] = (uint8_t)nm[l]; l++; }
+        while (nm[l] && off + l < sizeof(ubuf) - 48) { ubuf[off + l] = (uint8_t)nm[l]; l++; }
         off += l;
         off += (uint32_t)sprintf_local((char *)ubuf + off, " %x %c\n",
                                        users[i].hash, users[i].admin ? 'A' : 'U');
@@ -115,8 +108,8 @@ static void users_load(void) {
         }
         if (tok[0] && tok[1]) {
             user_t *u = &users[user_count++];
-            memset(u->name, 0, 9);
-            for (int k = 0; k < 8 && tok[0][k]; k++) u->name[k] = tok[0][k];
+            memset(u->name, 0, sizeof(u->name));
+            for (int k = 0; k < 16 && tok[0][k]; k++) u->name[k] = tok[0][k];
             u->hash = 0;
             for (const char *h = tok[1]; *h; h++) {
                 int d = (*h >= '0' && *h <= '9') ? *h - '0' :
@@ -257,7 +250,7 @@ int user_cmd(Vm *vm, const char *line) {
         }
         if (find_user(argv[1])) { vm_printf(vm, "user exists\n", 0, 0, 0); return 1; }
         user_t *u = &users[user_count++];
-        memset(u->name, 0, 9);
+        memset(u->name, 0, sizeof(u->name));
         strcpy(u->name, argv[1]);
         u->hash = fnv1a(argv[2]);
         u->admin = 0;
@@ -279,7 +272,7 @@ int user_cmd(Vm *vm, const char *line) {
         int n = fs_file_read(argv[1], app_buf + app_used, APP_BUF_SZ - app_used);
         if (n <= 0) { vm_printf(vm, "install: cannot read %s\n", (uint32_t)argv[1], 0, 0); return 1; }
         app_t *a = &apps[app_count++];
-        memset(a->name, 0, 9);
+        memset(a->name, 0, sizeof(a->name));
         strcpy(a->name, argv[1]);
         a->data = app_buf + app_used;
         a->len = (uint32_t)n;

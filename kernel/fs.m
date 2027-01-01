@@ -1,5 +1,8 @@
-/* KOS filesystem: bitmap allocator, chained directory listings, extent
- * files with link counts, trash/archive policy, defrag, debug/check/fix.
+/* KOS filesystem v3: bitmap allocator, chained directory listings (16-char
+ * plain names, hidden flags), extent files with link counts, trash/archive
+ * policy, defrag, debug/check/fix.
+ * Paths: '.' = root anchor + separator (".apps.Tetris"); hidden system
+ * entries are typed plainly (".trash" -> root/trash), shown only by ls -a.
  * Shell command dispatch lives here too (user commands in user.m).
  */
 #import <objc.h>
@@ -17,7 +20,7 @@
 static superblock_t sb;
 static uint8_t      bitmap[8192];       /* 1 bit per block, max 65536 blocks */
 static uint32_t     cwd_lba;            /* current directory first block */
-static char         cwd_name[64] = "/";
+static char         cwd_name[64] = ".";
 static BOOL         fs_ok = false;
 
 static dir_block_t  dbuf;                /* scratch dir block */
@@ -103,7 +106,7 @@ static BOOL dir_find(uint32_t dir_lba, const char *name,
     while (lba) {
         dir_read(lba, &dbuf);
         for (int i = 0; i < dbuf.count; i++)
-            if (strncmp2(dbuf.entries[i].name, name, 8) == 0) {
+            if (strncmp2(dbuf.entries[i].name, name, FS_NAME_LEN) == 0) {
                 if (out_lba) *out_lba = lba;
                 if (out_idx) *out_idx = i;
                 if (out_ent) *out_ent = dbuf.entries[i];
@@ -122,19 +125,22 @@ int strncmp2(const char *a, const char *b, int n) {
     return 0;
 }
 
-/* insert entry (name truncated to 8); keeps entries sorted within a block */
-static BOOL dir_insert(uint32_t dir_lba, const char *name, uint8_t type, uint32_t lba) {
+/* insert entry (name truncated to FS_NAME_LEN); keeps entries sorted
+ * within a block; flags = DIRENT_HIDDEN for system entries */
+static BOOL dir_insert(uint32_t dir_lba, const char *name, uint8_t type,
+                       uint32_t lba, uint8_t flags) {
     uint32_t cur = dir_lba;
     while (1) {
         dir_read(cur, &dbuf);
-        if (dbuf.count < 254) {
+        if (dbuf.count < FS_DIR_ENTRIES) {
             int pos = dbuf.count;
             for (int i = 0; i < dbuf.count; i++)
-                if (strncmp2(dbuf.entries[i].name, name, 8) > 0) { pos = i; break; }
+                if (strncmp2(dbuf.entries[i].name, name, FS_NAME_LEN) > 0) { pos = i; break; }
             for (int i = dbuf.count; i > pos; i--) dbuf.entries[i] = dbuf.entries[i - 1];
             memset(&dbuf.entries[pos], 0, sizeof(dir_entry_t));
-            for (int i = 0; i < 8 && name[i]; i++) dbuf.entries[pos].name[i] = name[i];
+            for (int i = 0; i < FS_NAME_LEN && name[i]; i++) dbuf.entries[pos].name[i] = name[i];
             dbuf.entries[pos].type = type;
+            dbuf.entries[pos].flags = flags;
             dbuf.entries[pos].lba = lba;
             dbuf.count++;
             dir_write(cur, &dbuf);
@@ -160,7 +166,7 @@ static uint32_t dir_remove(uint32_t dir_lba, const char *name) {
     while (lba) {
         dir_read(lba, &dbuf);
         for (int i = 0; i < dbuf.count; i++)
-            if (strncmp2(dbuf.entries[i].name, name, 8) == 0) {
+            if (strncmp2(dbuf.entries[i].name, name, FS_NAME_LEN) == 0) {
                 uint32_t file_lba = dbuf.entries[i].lba;
                 for (int j = i; j < dbuf.count - 1; j++) dbuf.entries[j] = dbuf.entries[j + 1];
                 dbuf.count--;
@@ -237,36 +243,41 @@ static int file_read_data(uint32_t lba, file_header_t *h, uint8_t *buf, uint32_t
     return (int)done;
 }
 
-/* ================= path resolution (used by public API below) ============ */
+/* ================= path resolution ================= */
+/* '.' grammar: leading '.' anchors at root, '.' separates components.
+ * ".apps.Tetris" = root/apps/Tetris; "myDocuments.PDF" is cwd-relative.
+ * Components match plain names (hidden flag is not part of the name):
+ * ".trash" resolves the hidden root/trash. ".." parent: TODO. */
 
-typedef struct { const char *name; uint32_t lba; uint8_t type; } fs_ref_t;
+typedef struct { const char *name; uint32_t lba; uint8_t type; uint8_t flags; } fs_ref_t;
 
-/* resolve a path (single-component steps, '/'-separated) to a dir or entry.
+/* resolve a path to a dir or entry.
  * returns: 0 = not found, 1 = found entry, 2 = found dir */
 static int path_resolve(const char *path, fs_ref_t *out) {
-    uint32_t dir = (path[0] == '/') ? sb.root_lba : cwd_lba;
-    char comp[16];
+    uint32_t dir = (path[0] == '.') ? sb.root_lba : cwd_lba;
+    char comp[FS_NAME_LEN + 1];
     int ci = 0;
-    fs_ref_t cur = { "", dir, DIRENT_DIR };
-    if (path[0] == 0) { *out = cur; return 2; }
-    for (const char *p = path; ; p++) {
-        if (*p == '/' || *p == 0) {
+    fs_ref_t cur = { "", dir, DIRENT_DIR, 0 };
+    if (path[0] == 0 || (path[0] == '.' && path[1] == 0)) { *out = cur; return 2; }
+    const char *p = path;
+    if (*p == '.') p++;                  /* leading '.' = root anchor */
+    for (; ; p++) {
+        if (*p == '.' || *p == 0) {
             comp[ci] = 0;
             if (ci > 0) {
-                if (strncmp2(comp, ".", 8) == 0) { /* stay */ }
-                else if (strncmp2(comp, "..", 8) == 0) {
+                if (strncmp2(comp, "..", FS_NAME_LEN) == 0) {
                     /* TODO: parent tracking via '..' entries; stay for now */
                 } else {
                     dir_entry_t e;
                     if (!dir_find(dir, comp, 0, 0, &e)) return 0;
-                    cur.name = comp; cur.lba = e.lba; cur.type = e.type;
+                    cur.name = comp; cur.lba = e.lba; cur.type = e.type; cur.flags = e.flags;
                     if (e.type == DIRENT_DIR) dir = e.lba;
                     else if (*p != 0) return 0;   /* file used as dir */
                 }
                 ci = 0;
             }
             if (*p == 0) break;
-        } else if (ci < 8) comp[ci++] = *p;
+        } else if (ci < FS_NAME_LEN) comp[ci++] = *p;
     }
     *out = cur;
     return cur.type == DIRENT_DIR ? 2 : 1;
@@ -287,9 +298,9 @@ BOOL fs_file_write(const char *path, const char *data, uint32_t len) {
     if (!fs_ok) return false;
     const char *name = path;
     uint32_t dir = cwd_lba;
-    if (path[0] == '/') { name = path + 1; dir = sb.root_lba; }
+    if (path[0] == '.') { name = path + 1; dir = sb.root_lba; }   /* root anchor */
     for (const char *p = name; *p; p++)
-        if (*p == '/') return false;   /* TODO: subdir writes */
+        if (*p == '.') return false;   /* TODO: subdir writes */
     file_header_t h;
     memset(&h, 0, sizeof(h));
     h.magic = FS_MAGIC_FILE; h.version = FS_VERSION;
@@ -314,7 +325,7 @@ BOOL fs_file_write(const char *path, const char *data, uint32_t len) {
             done += chunk;
         }
     dir_remove(dir, name);   /* overwrite semantics */
-    dir_insert(dir, name, DIRENT_FILE, lba);
+    dir_insert(dir, name, DIRENT_FILE, lba, 0);
     bitmap_save();
     return true;
 }
@@ -325,7 +336,7 @@ void fs_mount(void) {
     if (!ata_present()) { fs_ok = false; return; }
     ata_read(FS_SUPER_LBA, 1, &sb);
     if (sb.magic != FS_MAGIC_SUPER) {
-        /* autoformat blank disk (skeleton convenience; real: format cmd) */
+        /* autoformat blank disk (skeleton convenience; real: installer) */
         sb.magic = FS_MAGIC_SUPER; sb.version = FS_VERSION;
         sb.block_count = 4096;                 /* 16 MB default image */
         sb.bitmap_lba = 8;                     /* after kernel headroom */
@@ -339,11 +350,14 @@ void fs_mount(void) {
         dir_init_block(&dbuf, 0); dir_write(root_l, &dbuf);
         dir_init_block(&dbuf, 0); dir_write(trash_l, &dbuf);
         dir_init_block(&dbuf, 0); dir_write(arch_l, &dbuf);
+        /* hidden system dirs at root, sorted: archive, trash */
         dir_read(root_l, &dbuf);
-        dbuf.entries[0].type = DIRENT_DIR; dbuf.entries[0].lba = trash_l;
-        memcpy(dbuf.entries[0].name, ".trash", 7);
-        dbuf.entries[1].type = DIRENT_DIR; dbuf.entries[1].lba = arch_l;
-        memcpy(dbuf.entries[1].name, ".archive", 8);
+        dbuf.entries[0].type = DIRENT_DIR; dbuf.entries[0].flags = DIRENT_HIDDEN;
+        dbuf.entries[0].lba = arch_l;
+        memcpy(dbuf.entries[0].name, "archive", 8);
+        dbuf.entries[1].type = DIRENT_DIR; dbuf.entries[1].flags = DIRENT_HIDDEN;
+        dbuf.entries[1].lba = trash_l;
+        memcpy(dbuf.entries[1].name, "trash", 6);
         dbuf.count = 2;
         dir_write(root_l, &dbuf);
         sb.root_lba = root_l;
@@ -353,13 +367,13 @@ void fs_mount(void) {
         bitmap_load();
     }
     cwd_lba = sb.root_lba;
-    strcpy(cwd_name, "/");
+    strcpy(cwd_name, ".");
     fs_ok = true;
 }
 
 /* ================= commands (policy layer) ================= */
 
-static void cmd_ls(Vm *vm, const char *path) {
+static void cmd_ls(Vm *vm, const char *path, BOOL all) {
     fs_ref_t r;
     int kind = path_resolve(path, &r);
     uint32_t dir = (kind == 2) ? r.lba : cwd_lba;
@@ -369,15 +383,17 @@ static void cmd_ls(Vm *vm, const char *path) {
         for (int i = 0; i < dbuf.count; i++) {
             dir_entry_t *e = &dbuf.entries[i];
             file_header_t h;
-            char n[9];
-            for (int k = 0; k < 8; k++) n[k] = e->name[k];
-            n[8] = 0;
+            char n[FS_NAME_LEN + 1];
+            for (int k = 0; k < FS_NAME_LEN; k++) n[k] = e->name[k];
+            n[FS_NAME_LEN] = 0;
+            if ((e->flags & DIRENT_HIDDEN) && !all) continue;   /* visibility */
             const char *kind2 = (e->type == DIRENT_DIR) ? "<DIR>" :
                                (e->type == DIRENT_FILE) ? "FILE " : "?";
+            const char *hid = (e->flags & DIRENT_HIDDEN) ? " (hidden)" : "";
             if (e->type == DIRENT_FILE && !header_read(e->lba, &h))
-                vm_printf(vm, "%s %s (dangling)\n", (uint32_t)kind2, (uint32_t)n, 0);
+                vm_printf(vm, "%s %s (dangling)%s\n", (uint32_t)kind2, (uint32_t)n, (uint32_t)hid);
             else
-                vm_printf(vm, "%s %s\n", (uint32_t)kind2, (uint32_t)n, 0);
+                vm_printf(vm, "%s %s%s\n", (uint32_t)kind2, (uint32_t)n, (uint32_t)hid);
         }
         lba = dbuf.chain_next_lba;
     }
@@ -416,7 +432,7 @@ static void cmd_link(Vm *vm, const char *src, const char *dst) {
     header_read(r.lba, &h);
     h.link_count++;
     header_write(r.lba, &h, 0);   /* NOTE: rewrites header, keeps inline data */
-    dir_insert(cwd_lba, dst, DIRENT_FILE, r.lba);
+    dir_insert(cwd_lba, dst, DIRENT_FILE, r.lba, 0);
     vm_printf(vm, "linked; %s now has %d links\n", (uint32_t)dst, h.link_count, 0);
 }
 
@@ -445,7 +461,7 @@ static void cmd_delete(Vm *vm, const char *name, BOOL force_data) {
     if (path_resolve(name, &r) != 1) { vm_printf(vm, "delete: no such file\n", 0, 0, 0); return; }
     file_header_t h;
     if (!header_read(r.lba, &h)) { vm_printf(vm, "delete: dangling\n", 0, 0, 0); return; }
-    dir_remove(cwd_lba, name);
+    dir_remove(cwd_lba, r.name);
     if (force_data) {
         int orphans = (int)h.link_count - 1;
         free_file_data(r.lba);
@@ -462,19 +478,19 @@ static void cmd_delete(Vm *vm, const char *name, BOOL force_data) {
 static BOOL move_link(const char *name, uint32_t to_dir) {
     fs_ref_t r;
     if (path_resolve(name, &r) == 0) return false;
-    dir_remove(cwd_lba, name);
-    dir_insert(to_dir, name, r.type, r.lba);
+    dir_remove(cwd_lba, r.name);
+    dir_insert(to_dir, r.name, r.type, r.lba, r.flags);   /* keep hidden flag */
     return true;
 }
 
 static uint32_t trash_lba(void) {
     fs_ref_t r;
-    path_resolve("/.trash", &r);
+    path_resolve(".trash", &r);
     return r.lba;
 }
 static uint32_t archive_lba(void) {
     fs_ref_t r;
-    path_resolve("/.archive", &r);
+    path_resolve(".archive", &r);
     return r.lba;
 }
 
@@ -563,9 +579,12 @@ void vm_exec_shell(Vm *vm, const char *line) {
 
     const char *cmd = argv[0];
     if (!strncmp2(cmd, "help", 8)) {
-        vm_write(vm, "FS: ls [path] cd dir read f write f text.. link a b copy a b\n"
+        vm_write(vm, "FS: ls [-a] [path] cd dir read f write f text link a b copy a b\n"
                      "    move a dir | delete f | trash f | restore f | destroy f\n"
                      "    defrag [-n] | debug stat|bitmap|check | format\n"
+                     "Paths: '.' = root + separator (.apps.Tetris = root/apps/Tetris)\n"
+                     "    hidden system dirs (trash, archive): ls -a shows them\n"
+                     "    '..' parent TODO | '/' sum-up (myDocuments.PDF/TXT.*) TODO\n"
                      "Sessions are per-VM: start name pass | stop (login/logout\n"
                      "    work as aliases; re-start hands over to the new user)\n"
                      "    handover to vm# name pass   (receiver's password)\n"
@@ -574,8 +593,17 @@ void vm_exec_shell(Vm *vm, const char *line) {
                      "       install f (admin) | apps\n"
                      "Default login: root / admin (change with passwd!)\n"
                      "TODO: on-the-fly compiler hooks here (vm_exec -> import/compile/run)\n");
-    } else if (!strncmp2(cmd, "ls", 8))       { if (fs_ok) cmd_ls(vm, argc > 1 ? argv[1] : ""); else vm_printf(vm, "no disk\n", 0, 0, 0); }
-    else if (!strncmp2(cmd, "cd", 8))          { if (fs_ok) cmd_cd(vm, argc > 1 ? argv[1] : "/"); }
+    } else if (!strncmp2(cmd, "ls", 8)) {
+        if (fs_ok) {
+            const char *p = ""; BOOL all = false;
+            if (argc > 1 && argv[1][0] == '-') {
+                if (argv[1][1] == 'a') all = true;
+                if (argc > 2) p = argv[2];
+            } else if (argc > 1) p = argv[1];
+            cmd_ls(vm, p, all);
+        } else vm_printf(vm, "no disk\n", 0, 0, 0);
+    }
+    else if (!strncmp2(cmd, "cd", 8))          { if (fs_ok) cmd_cd(vm, argc > 1 ? argv[1] : "."); }
     else if (!strncmp2(cmd, "read", 8))        { if (fs_ok) cmd_read(vm, argv[1]); }
     else if (!strncmp2(cmd, "write", 8))       { if (fs_ok) cmd_write(vm, argv[1], argc > 2 ? argv[2] : ""); }
     else if (!strncmp2(cmd, "link", 8))        { if (fs_ok) cmd_link(vm, argv[1], argv[2]); }
