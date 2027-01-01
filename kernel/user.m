@@ -40,22 +40,7 @@ static uint32_t fnv1a(const char *s) {
 int user_logged_in(void) { return logged_in; }
 int user_is_admin(void)  { return logged_in && cur_admin; }
 
-static uint8_t ubuf[4096];
-
-static void users_save(void) {
-    uint32_t off = 0;
-    for (int i = 0; i < user_count && off < sizeof(ubuf) - 32; i++) {
-        const char *nm = users[i].name;
-        uint32_t l = 0;
-        while (nm[l] && off + l < sizeof(ubuf) - 32) { ubuf[off + l] = (uint8_t)nm[l]; l++; }
-        off += l;
-        off += (uint32_t)sprintf_local((char *)ubuf + off, " %x %c\n",
-                                       users[i].hash, users[i].admin ? 'A' : 'U');
-    }
-    fs_file_write(USERS_FILE, (const char *)ubuf, off);
-}
-
-/* minimal sprintf: %x %c only, returns length written */
+/* minimal sprintf: %x (a1) %c (a2) only; returns length written */
 static int sprintf_local(char *out, const char *fmt, uint32_t a1, uint32_t a2) {
     char *o = out;
     for (const char *p = fmt; *p; p++) {
@@ -71,6 +56,21 @@ static int sprintf_local(char *out, const char *fmt, uint32_t a1, uint32_t a2) {
         } else *o++ = *p;
     }
     return (int)(o - out);
+}
+
+static uint8_t ubuf[4096];
+
+static void users_save(void) {
+    uint32_t off = 0;
+    for (int i = 0; i < user_count && off < sizeof(ubuf) - 32; i++) {
+        const char *nm = users[i].name;
+        uint32_t l = 0;
+        while (nm[l] && off + l < sizeof(ubuf) - 32) { ubuf[off + l] = (uint8_t)nm[l]; l++; }
+        off += l;
+        off += (uint32_t)sprintf_local((char *)ubuf + off, " %x %c\n",
+                                       users[i].hash, users[i].admin ? 'A' : 'U');
+    }
+    fs_file_write(USERS_FILE, (const char *)ubuf, off);
 }
 
 static void users_load(void) {
