@@ -13,12 +13,13 @@
  *     entry size = 8 + name_len; at most 128 entries / block; chain on full.
  *   info at 4080: count (u16); chain_next_lba (u32 at 4084); pad to 4096.
  *
- * Names: 0..255 bytes (filename length is an explicit byte, not padded).
+ * Names: filename length is an 8-bit field, 0..255 bytes (not padded).
+ * Command strings (shell line) are 32-bit-length strings: the length
+ * field is a u32 (buffer currently bounded at 8 KB until VM grows).
  * '.' path grammar: leading '.' anchors at root, '.' separates
  * components: ".apps.Tetris" = root/apps/Tetris. Hidden (system) entries
  * carry flags bit0; typed by plain name (".trash" = root/trash),
  * invisible to ls unless "ls -a". '/' sum-up operator: TODO.
- * Command strings (shell line) are 16-bit-length strings: max 65535.
  *
  * File block (4KB): 1KB header + 3KB inline data (first/only extent).
  *   Larger files chain through the extent list in the header.
@@ -34,8 +35,10 @@
 #define FS_MAGIC_FILE   0x4B4F5346u   /* "KOSF" */
 #define FS_VERSION      4
 
-#define FS_NAME_MAX     255           /* filename length: 0..255 */
+#define FS_NAME_MAX     255           /* filename length: 8-bit field, 0..255 */
 #define FS_DIR_MAX_ENTS 128           /* entries per listing block */
+
+#define FS_CMD_MAX      8192          /* command string buffer (u32 length) */
 
 #define DIRENT_FREE 0
 #define DIRENT_FILE 1
