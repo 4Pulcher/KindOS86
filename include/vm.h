@@ -26,6 +26,12 @@ void  layout_split_focused(Vm *new_vm);
 void  compositor_paint(void);
 void  vm_system_init(void);
 
+/* per-VM login session state (lives in TTerminal, used by user.m) */
+const char *vm_user_name(Vm *vm);
+int   vm_user_logged(Vm *vm);
+int   vm_user_admin(Vm *vm);
+void  vm_set_user(Vm *vm, const char *name, int admin, int logged);
+
 /* shell command dispatch (fs.m) */
 void  vm_exec_shell(Vm *vm, const char *line);
 
