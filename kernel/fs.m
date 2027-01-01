@@ -146,6 +146,7 @@ static void dir_load(uint32_t lba, dir_cache_t *d) {
     d->chain = 0;
     memcpy(&d->count, blkbuf + DIR_DATA_SZ, 2);
     memcpy(&d->chain, blkbuf + DIR_DATA_SZ + 4, 4);
+    if (d->count > FS_DIR_MAX_ENTS) d->count = FS_DIR_MAX_ENTS;  /* corrupt block guard */
     uint32_t off = 0;
     for (int i = 0; i < d->count && off < DIR_DATA_SZ; i++)
         off += ent_unpack(blkbuf + off, &d->ents[i]);
@@ -527,7 +528,10 @@ void fs_mount(void) {
         memset(bitmap, 0, sizeof(bitmap));
         bitmap_set(0, 1); bitmap_set(1, 1);
         for (uint32_t s = 0; s < bitmap_sectors(); s++) bitmap_set((sb.bitmap_lba + s) / FS_BLOCK_SECT, 1);
+        /* free count must be honest about the blocks marked above */
         sb.free_blocks = sb.block_count;
+        for (uint32_t b = 0; b < sb.block_count && b < MAX_DISK_BLOCKS; b++)
+            if (bitmap_get(b)) sb.free_blocks--;
         uint32_t root_l, trash_l, arch_l;
         block_alloc(&root_l); block_alloc(&trash_l); block_alloc(&arch_l);
         dir_new_block(root_l); dir_new_block(trash_l); dir_new_block(arch_l);
@@ -605,7 +609,7 @@ static void cmd_link(Vm *vm, const char *src, const char *dst) {
     fs_ref_t r;
     if (path_resolve(src, &r) != 1) { vm_printf(vm, "link: no such file\n", 0, 0, 0); return; }
     file_header_t h;
-    header_read(r.lba, &h);
+    if (!header_read(r.lba, &h)) { vm_printf(vm, "link: dangling link\n", 0, 0, 0); return; }
     h.link_count++;
     header_write(r.lba, &h, 0);   /* NOTE: rewrites header, keeps inline data */
     char pbuf[FS_NAME_MAX + 1];
@@ -622,7 +626,7 @@ static void cmd_copy(Vm *vm, const char *src, const char *dst) {
     file_header_t h;
     if (!header_read(r.lba, &h)) { vm_printf(vm, "copy: dangling\n", 0, 0, 0); return; }
     static uint8_t fbuf[64 * 1024];
-    int n = file_read_data(r.lba, &h, fbuf, sizeof(fbuf));
+    int n = file_read_data(r.lba, &h, fbuf, sizeof(fbuf) - 1);   /* room for NUL */
     fbuf[n > 0 ? n : 0] = 0;
     cmd_write(vm, dst, (const char *)fbuf);
 }
@@ -673,12 +677,14 @@ static BOOL move_link(const char *name, uint32_t to_dir) {
 
 static uint32_t trash_lba(void) {
     fs_ref_t r;
-    path_resolve(".trash", &r);
+    r.lba = 0;
+    if (path_resolve(".trash", &r) != 2) return 0;
     return r.lba;
 }
 static uint32_t archive_lba(void) {
     fs_ref_t r;
-    path_resolve(".archive", &r);
+    r.lba = 0;
+    if (path_resolve(".archive", &r) != 2) return 0;
     return r.lba;
 }
 
@@ -756,6 +762,7 @@ static void cmd_debug(Vm *vm, const char *sub) {
 
 void vm_exec_shell(Vm *vm, const char *line) {
     char argv[16][FS_NAME_MAX + 1];
+    memset(argv, 0, sizeof(argv));    /* missing args are empty strings, not wild pointers */
     int argc = 0, wi = 0;
     for (const char *p = line; *p && argc < 16; p++) {
         if (*p == ' ') { if (wi) { argv[argc][wi] = 0; argc++; wi = 0; } }
