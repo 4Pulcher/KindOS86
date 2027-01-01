@@ -77,4 +77,8 @@ typedef struct {
 } file_header_t;               /* header occupies block[0..1024]; data at 1024.. */
 
 void fs_mount(void);           /* init + autoformat if blank disk */
+
+/* public FS file API (implemented in fs.m; used by user.m and later apps) */
+int  fs_file_read(const char *path, uint8_t *buf, uint32_t bufsz);   /* bytes or -1 */
+BOOL fs_file_write(const char *path, const char *data, uint32_t len); /* create/overwrite */
 #endif
