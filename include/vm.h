@@ -8,6 +8,7 @@
 typedef struct objc_object Vm;
 
 Vm   *vm_create(void);
+Vm   *vm_by_id(int n);
 void  vm_close(Vm *vm, int kill);
 void  vm_putc(Vm *vm, char c);
 void  vm_write(Vm *vm, const char *s);

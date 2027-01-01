@@ -1,9 +1,15 @@
 /* User/admin management + RAM app installer.
  * Sessions are PER-VM: each terminal VM starts/stops its own user.
  * Commands: start (login), stop (logout), whoami, users, useradd, passwd,
- *           install, apps. login/logout remain as aliases of start/stop.
- * start while already started hands the VM over to the new user:
- * the same VM memory keeps its shell state, only the identity changes.
+ *           install, apps, handover to/from.
+ *   start name pass        - start THIS VM's session (login alias)
+ *   stop                   - end THIS VM's session; others unaffected
+ *   handover to N U P      - start user U's session in VM#N (its memory stays);
+ *                            P = the RECEIVER user's password (proves the new
+ *                            identity being installed there)
+ *   handover from N P      - adopt the started session of VM#N into THIS VM;
+ *                            P = the OWNER's password (proves the right to
+ *                            take their session). VM#N is logged out.
  * install is admin-gated by the ACTING VM's session.
  * TODO: the "run" hook for installed apps waits for the on-the-fly compiler.
  */
@@ -40,6 +46,12 @@ static uint32_t fnv1a(const char *s) {
 
 int user_vm_logged(Vm *vm) { return vm_user_logged(vm); }
 int user_vm_admin(Vm *vm)  { return vm_user_admin(vm); }
+
+static int str2int(const char *s) {
+    int v = 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    return v;
+}
 
 /* minimal sprintf: %x (a1) %c (a2) only; returns length written */
 static int sprintf_local(char *out, const char *fmt, uint32_t a1, uint32_t a2) {
@@ -122,9 +134,10 @@ void user_init(void) {
 
 /* ================= command handling ================= */
 
-static int tok_args(const char *line, char argv[3][24]) {
+/* up to 6 tokens: handover to <vm> <name> <pass> */
+static int tok_args(const char *line, char argv[6][24]) {
     int argc = 0, wi = 0;
-    for (const char *p = line; *p && argc < 3; p++) {
+    for (const char *p = line; *p && argc < 6; p++) {
         if (*p == ' ') { if (wi) { argv[argc][wi] = 0; argc++; wi = 0; } }
         else if (wi < 23) argv[argc][wi++] = *p;
     }
@@ -139,7 +152,7 @@ static user_t *find_user(const char *name) {
 }
 
 int user_cmd(Vm *vm, const char *line) {
-    char argv[3][24];
+    char argv[6][24];
     int argc = tok_args(line, argv);
     if (argc < 1) return 0;
     const char *cmd = argv[0];
@@ -171,6 +184,56 @@ int user_cmd(Vm *vm, const char *line) {
         if (!vm_user_logged(vm)) { vm_printf(vm, "stop: not started\n", 0, 0, 0); return 1; }
         vm_set_user(vm, "", 0, 0);
         vm_printf(vm, "stopped (other VMs unaffected)\n", 0, 0, 0);
+        return 1;
+    }
+    /* handover to <vm#> <name> <pass>: start user <name> in VM#<vm#>.
+     * The RECEIVER's password proves the identity installed there.
+     * The target VM keeps its memory; any session it had is replaced. */
+    if (strcmp(cmd, "handover") == 0 && strcmp(argv[1], "to") == 0) {
+        if (argc < 5) {
+            vm_printf(vm, "usage: handover to vm# name password\n", 0, 0, 0);
+            return 1;
+        }
+        Vm *target = vm_by_id(str2int(argv[2]));
+        if (!target) { vm_printf(vm, "handover: no VM %s\n", (uint32_t)argv[2], 0, 0); return 1; }
+        user_t *u = find_user(argv[3]);
+        if (!u || u->hash != fnv1a(argv[4])) {
+            vm_printf(vm, "handover: receiver login failed\n", 0, 0, 0);
+            return 1;
+        }
+        vm_set_user(target, u->name, u->admin, 1);
+        vm_printf(target, "session handed over to %s%s (same memory)\n",
+                  (uint32_t)u->name, (uint32_t)(u->admin ? " (admin)" : ""), 0);
+        vm_printf(vm, "vm%s now runs as %s\n",
+                  (uint32_t)argv[2], (uint32_t)u->name, 0);
+        return 1;
+    }
+    /* handover from <vm#> <pass>: adopt the started session of VM#<vm#>
+     * into THIS VM. The OWNER's password proves the right to take it.
+     * The session MOVES: the source VM is logged out, this VM takes it,
+     * and this VM keeps its own memory. */
+    if (strcmp(cmd, "handover") == 0 && strcmp(argv[1], "from") == 0) {
+        if (argc < 4) {
+            vm_printf(vm, "usage: handover from vm# password\n", 0, 0, 0);
+            return 1;
+        }
+        Vm *source = vm_by_id(str2int(argv[2]));
+        if (!source) { vm_printf(vm, "handover: no VM %s\n", (uint32_t)argv[2], 0, 0); return 1; }
+        if (!vm_user_logged(source)) {
+            vm_printf(vm, "handover: VM %s has no session\n", (uint32_t)argv[2], 0, 0);
+            return 1;
+        }
+        user_t *u = find_user(vm_user_name(source));
+        if (!u || u->hash != fnv1a(argv[3])) {
+            vm_printf(vm, "handover: owner login failed\n", 0, 0, 0);
+            return 1;
+        }
+        vm_set_user(vm, u->name, u->admin, 1);
+        vm_set_user(source, "", 0, 0);
+        vm_printf(source, "session taken over to another VM\n", 0, 0, 0);
+        vm_printf(vm, "took over session of vm%s: now %s%s\n",
+                  (uint32_t)argv[2], (uint32_t)u->name,
+                  (uint32_t)(u->admin ? " (admin)" : ""));
         return 1;
     }
     if (strcmp(cmd, "whoami") == 0) {

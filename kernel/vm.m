@@ -172,6 +172,13 @@ static void layout_remove(TTerminal *vm) {
 /* ============ C-facing API ============ */
 
 Vm *vm_create(void)  { return (Vm *)[[TTerminal alloc] initWithId:next_id++]; }
+Vm *vm_by_id(int n) {
+    for (int i = 0; i < node_used; i++) {
+        TTerminal *t = node_pool[i].leaf ? node_pool[i].vm : NULL;
+        if (t && t->alive && t->id == n) return (Vm *)t;
+    }
+    return NULL;
+}
 void vm_putc(Vm *vm, char c)   { [((TTerminal *)vm) putchar:c]; }
 void vm_write(Vm *vm, const char *s) { [((TTerminal *)vm) write:s]; }
 void vm_printf(Vm *vm, const char *fmt, uint32_t a1, uint32_t a2, uint32_t a3) {
@@ -327,6 +334,7 @@ void vm_system_init(void) {
                      "Super+End close | Super+Delete kill\n", 0, 0, 0);
     vm_printf(first, "Type 'help'. Commands: ls cd read write link copy move delete "
                      "trash restore emptytrash destroy defrag debug\n", 0, 0, 0);
-    vm_printf(first, "Sessions are per-VM: start name pass | stop\n", 0, 0, 0);
+    vm_printf(first, "Sessions are per-VM: start name pass | stop | "
+                     "handover to/from vm\n", 0, 0, 0);
     vm_printf(first, "vm%d> ", ((TTerminal *)first)->id, 0, 0);
 }
